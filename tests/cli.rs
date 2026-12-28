@@ -85,6 +85,29 @@ fn check_reports_all_errors() {
 }
 
 #[test]
+fn config_extra_blocks_survive_edits() {
+    let root = tmp_root("extras");
+    fs::write(
+        root.join("pakt.conf"),
+        "use { base }\ngroup base {\n  a\n}\nservices {\n  enable foo.service\n}\naliases {\n  ll=ls -l\n}\nbashrc {\n  export EDITOR=helix\n}\n",
+    )
+    .unwrap();
+    let o = pakt(&root, &["check"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = pakt(&root, &["add", "-g", "base", "b"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = pakt(&root, &["remove", "a"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let conf = fs::read_to_string(root.join("pakt.conf")).unwrap();
+    assert!(conf.contains("enable foo.service"), "{conf}");
+    assert!(conf.contains("ll=ls -l"), "{conf}");
+    assert!(conf.contains("export EDITOR=helix"), "{conf}");
+    assert!(conf.contains("  b\n"), "{conf}");
+    assert!(root.join("pakt.conf.bak").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn help_and_version() {
     let o = Command::new(env!("CARGO_BIN_EXE_pakt")).arg("--version").output().unwrap();
     assert!(o.status.success());

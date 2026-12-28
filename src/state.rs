@@ -3,7 +3,7 @@
 //! Format: one line per package: `<name>\t<version>\tE|D` (explicit or dependency).
 
 use crate::pacman;
-use crate::util::{lines, Res};
+use crate::util::{lines, write_atomic, Res};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -58,10 +58,7 @@ impl State {
     }
 
     pub fn save(&self, path: &Path) -> Res<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        fs::write(path, self.render()).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        write_atomic(path, self.render().as_bytes())
     }
 }
 

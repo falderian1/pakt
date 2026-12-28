@@ -3,12 +3,62 @@
 //! sandbox using the system's own `base-devel` + `makepkg`, install the result
 //! with `pacman -U`.
 
+use crate::json::{Json, Parser};
 use crate::pacman;
-use crate::util::{run, Res};
-use std::collections::BTreeSet;
+use crate::util::{out, run, Res};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn url_encode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+/// Latest AUR versions for a list of package names (chunked RPC requests).
+pub fn rpc_versions(names: &[String]) -> (BTreeMap<String, String>, Option<String>) {
+    let mut map = BTreeMap::new();
+    let mut err = None;
+    for chunk in names.chunks(50) {
+        let mut url = String::from("https://aur.archlinux.org/rpc/v5/info?");
+        for (i, n) in chunk.iter().enumerate() {
+            if i > 0 {
+                url.push('&');
+            }
+            url.push_str("arg[]=");
+            url.push_str(&url_encode(n));
+        }
+        match out(Command::new("curl").args(["-fsSL", "--max-time", "20", "--", &url])) {
+            Ok(body) => {
+                if let Some(root) = Parser::new(&body).value() {
+                    if let Some(Json::Arr(results)) = root.get("results") {
+                        for r in results {
+                            if let (Some(n), Some(v)) = (
+                                r.get("Name").and_then(Json::as_str),
+                                r.get("Version").and_then(Json::as_str),
+                            ) {
+                                map.insert(n.to_string(), v.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if err.is_none() {
+                    err = Some(e);
+                }
+            }
+        }
+    }
+    (map, err)
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SrcInfo {

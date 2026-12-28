@@ -6,29 +6,33 @@ _pakt_comp() {
   cmd=""
   for ((i=1; i<COMP_CWORD; i++)); do
     case "${COMP_WORDS[i]}" in
-      apply|prune|status|check|list|orphans|add|remove|use|search|versions|pin|unpin|downgrade|rollback|files|usage|export|init|version|help|lsp|completions)
+      apply|update|upgrade|prune|status|check|preflight|doctor|clean|list|orphans|add|install|uninstall|remove|why|use|search|versions|pin|unpin|downgrade|rollback|files|usage|export|init|version|help|lsp|completions)
         cmd="${COMP_WORDS[i]}"; break;;
     esac
   done
   if [ -z "$cmd" ]; then
-    COMPREPLY=( $(compgen -W "apply prune status check list orphans add remove use search versions pin unpin downgrade rollback files usage export init version help lsp completions" -- "$cur") )
+    COMPREPLY=( $(compgen -W "apply update upgrade prune status check preflight doctor clean list orphans add install uninstall remove why use search versions pin unpin downgrade rollback files usage export init version help lsp completions" -- "$cur") )
     return
   fi
   case "$cmd" in
     use)
       COMPREPLY=( $(compgen -W "$(pakt __complete groups 2>/dev/null)" -- "$cur") ) ;;
-    add)
+    add|install)
       if [ "$prev" = "-g" ] || [ "$prev" = "--group" ]; then
         COMPREPLY=( $(compgen -W "$(pakt __complete groups 2>/dev/null)" -- "$cur") )
       else
         COMPREPLY=( $(compgen -W "$(pakt __complete repo 2>/dev/null)" -- "$cur") )
       fi ;;
-    remove|pin|unpin|versions|downgrade|files)
+    remove|uninstall|why|pin|unpin|versions|downgrade|files)
       COMPREPLY=( $(compgen -W "$(pakt __complete packages 2>/dev/null)" -- "$cur") ) ;;
     apply|prune|rollback)
       COMPREPLY=( $(compgen -W "-n --dry-run -y --yes --prune --rebuild-local" -- "$cur") ) ;;
+    update|upgrade)
+      COMPREPLY=( $(compgen -W "-n --dry-run -y --yes" -- "$cur") ) ;;
+    clean)
+      COMPREPLY=( $(compgen -W "-n --dry-run -y --yes --all" -- "$cur") ) ;;
     list)
-      COMPREPLY=( $(compgen -W "--all --repo --aur --local --updates --missing --pinned --sort --reverse --limit --top --filter --grep --tsv --no-header --no-summary" -- "$cur") ) ;;
+      COMPREPLY=( $(compgen -W "--all --repo --aur --local --updates --missing --pinned --sort --reverse --limit --top --filter --grep --tsv --json --no-header --no-summary" -- "$cur") ) ;;
     orphans)
       COMPREPLY=( $(compgen -W "-n --dry-run --remove -y --yes" -- "$cur") ) ;;
   esac

@@ -4,10 +4,9 @@ use crate::config::{self, Config};
 use crate::pacman;
 use crate::state::State;
 use crate::util::{confirm, out, Res};
-use crate::{aur, local, util, versions};
+use crate::{aur, local, preflight, shell, systemd, util, versions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -138,12 +137,20 @@ fn print_extra_hint(plan: &Plan) {
 pub fn status(root: &Path) -> Res<()> {
     let cfg = load_config(root)?;
     let plan = make_plan(&cfg, false)?;
+    let svc = systemd::plan(&cfg)?;
+    let sh = shell::plan(&cfg)?;
     let clean = plan.missing_repo.is_empty()
         && plan.missing_aur.is_empty()
         && plan.missing_local.is_empty()
         && plan.pinned.is_empty()
-        && plan.extra.is_empty();
+        && plan.extra.is_empty()
+        && !svc.dirty
+        && !sh.dirty;
     print_installs(&plan);
+    systemd::print_plan(&svc);
+    if sh.dirty {
+        println!("shell     {}", sh.summary());
+    }
     print_extra_hint(&plan);
     if clean {
         println!("in sync.");
@@ -182,40 +189,52 @@ fn find_cached_archive(dirs: &[PathBuf], name: &str, ver: &str) -> Option<PathBu
     None
 }
 
-/// Write `packages/<name>/files` and a zero-byte symlink view `root/` of installed files.
+/// Write `packages/<name>/files` manifest (generated on demand by `pakt files`).
+/// No symlink tree is kept: it duplicated every installed file as an inode.
 fn record_files(root: &Path, name: &str) -> Res<()> {
     let files = pacman::files_of(name)?;
     let dir = root.join("packages").join(name);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let mut manifest = String::new();
+    // Drop legacy symlink view from older versions.
     let view = dir.join("root");
-    let _ = fs::remove_dir_all(&view);
+    if view.exists() {
+        let _ = fs::remove_dir_all(&view);
+    }
+    let mut manifest = String::new();
     for f in &files {
         manifest.push_str(&format!("{}\n", f.display()));
-        if f.is_dir() {
-            continue;
-        }
-        let Some(rel) = f.strip_prefix("/").ok() else { continue };
-        let dest = view.join(rel);
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = symlink(f, &dest);
     }
-    fs::write(dir.join("files"), manifest).map_err(|e| format!("cannot write files manifest: {e}"))
+    util::write_atomic(&dir.join("files"), manifest.as_bytes())
 }
 
-/// After a successful apply, cache artifacts + file manifests for changed packages.
-fn record_after(root: &Path, before: &State, after: &State, aur_built: &[PathBuf]) {
+/// Keep only current + previous versions of a package in pakt's store.
+fn prune_package_archives(dir: &Path, keep: &BTreeSet<String>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !pacman::is_pkg_archive(&p) {
+            continue;
+        }
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if let Some(v) = versions::version_of_archive(&p, name) {
+            if !keep.contains(&v) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// After a successful apply, cache artifacts for explicit/built packages and
+/// prune old versions. Dependency archives stay in pacman's own cache.
+fn record_after(root: &Path, before: &State, after: &State, built: &[PathBuf]) {
     let cache = pacman::cache_dir();
     for p in after.packages.values() {
         let changed = before.packages.get(&p.name).map(|b| b.version != p.version).unwrap_or(true);
         if !changed {
             continue;
         }
-        // AUR artifacts first
         let mut stored = false;
-        for a in aur_built {
+        for a in built {
             if let Ok(n) = pacman::pkg_name_of_file(a) {
                 if n == p.name {
                     if store_artifact(root, &p.name, a).is_ok() {
@@ -224,12 +243,31 @@ fn record_after(root: &Path, before: &State, after: &State, aur_built: &[PathBuf
                 }
             }
         }
-        if !stored {
+        if !stored && p.explicit {
             if let Some(a) = find_cached_archive(&[cache.clone()], &p.name, &p.version) {
                 let _ = store_artifact(root, &p.name, &a);
             }
         }
-        let _ = record_files(root, &p.name);
+        let mut keep = BTreeSet::new();
+        keep.insert(p.version.clone());
+        if let Some(b) = before.packages.get(&p.name) {
+            keep.insert(b.version.clone());
+        }
+        prune_package_archives(&root.join("packages").join(&p.name), &keep);
+    }
+}
+
+/// Remove temporary build trees after artifacts have been cached.
+fn cleanup_build(root: &Path) {
+    let build = root.join("build");
+    let Ok(rd) = fs::read_dir(&build) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
     }
 }
 
@@ -242,12 +280,16 @@ pub fn apply(root: &Path, dry_run: bool, yes: bool, prune: bool) -> Res<()> {
 pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_local: bool) -> Res<()> {
     let cfg = load_config(root)?;
     let plan = make_plan(&cfg, rebuild_local)?;
+    let svc = systemd::plan(&cfg)?;
+    let sh = shell::plan(&cfg)?;
     let installs = !plan.missing_repo.is_empty()
         || !plan.missing_aur.is_empty()
         || !plan.missing_local.is_empty()
         || !plan.pinned.is_empty();
     let removes = prune && !plan.extra.is_empty();
-    if !installs && !removes {
+    let svc_dirty = svc.dirty;
+    let sh_dirty = sh.dirty;
+    if !installs && !removes && !svc_dirty && !sh_dirty {
         if !prune {
             print_extra_hint(&plan);
         }
@@ -255,6 +297,12 @@ pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_lo
         return Ok(());
     }
     print_installs(&plan);
+    if svc_dirty {
+        systemd::print_plan(&svc);
+    }
+    if sh_dirty {
+        println!("shell     {}", sh.summary());
+    }
     if prune {
         print_removals(&plan);
     } else {
@@ -262,6 +310,13 @@ pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_lo
     }
     if dry_run {
         return Ok(());
+    }
+    preflight::run_for_plan(root, &cfg, &plan, installs || removes, true)?;
+    let (free, footprint) = preflight::disk_report(root);
+    if let Some(f) = free {
+        println!("disk: {} free, pakt footprint {}", human(f), human(footprint));
+    } else {
+        println!("disk: free space unavailable, pakt footprint {}", human(footprint));
     }
     if !confirm("Apply?", yes) {
         println!("aborted.");
@@ -277,39 +332,323 @@ pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_lo
     }
     let mut built_archives: Vec<PathBuf> = Vec::new();
     let mut visited = BTreeSet::new();
-    if !plan.missing_aur.is_empty() {
-        for (name, _) in &plan.missing_aur {
-            let built = aur::build_install(name, root, &mut visited)?;
-            built_archives.extend(built);
-        }
+    for (name, _) in &plan.missing_aur {
+        let built = aur::build_install(name, root, &mut visited)?;
+        built_archives.extend(built);
     }
-    if !plan.missing_local.is_empty() {
-        for (_name, dir, _ver) in &plan.missing_local {
-            let built = local::build_install(dir, root, &mut visited)?;
-            built_archives.extend(built);
-        }
+    for (_name, dir, _ver) in &plan.missing_local {
+        let built = local::build_install(dir, root, &mut visited)?;
+        built_archives.extend(built);
     }
-    if !plan.pinned.is_empty() {
-        // Fetch pinned archives (cache first, then Arch Linux Archive) and install them.
-        let mut files: Vec<PathBuf> = Vec::new();
-        for (name, ver) in &plan.pinned {
-            let a = versions::fetch_archive(root, name, ver)?;
-            let stored = store_artifact(root, name, &a).unwrap_or(a);
-            files.push(stored);
-        }
-        pacman::install_files(&files).map_err(|e| {
-            format!("{e}\nhint: a pinned version may need its older dependencies pinned too (name=version in pakt.conf)")
-        })?;
-    }
+    install_pinned(root, &plan.pinned)?;
     if removes {
         pacman::remove(&plan.extra)?;
+    }
+    if !cfg.services.is_empty() {
+        systemd::apply(&cfg)?;
+    }
+    if sh_dirty {
+        shell::apply(&cfg)?;
     }
 
     let after = State::capture()?;
     after.save(&root.join("state"))?;
     record_after(root, &before, &after, &built_archives);
+    cleanup_build(root);
+    let fresh: Vec<String> = after
+        .packages
+        .keys()
+        .filter(|n| !before.packages.contains_key(*n))
+        .cloned()
+        .collect();
+    let _ = crate::info::suggest_optional_deps(&fresh);
     println!("applied.");
     Ok(())
+}
+
+fn install_pinned(root: &Path, pinned: &[(String, String)]) -> Res<()> {
+    if pinned.is_empty() {
+        return Ok(());
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (name, ver) in pinned {
+        let a = versions::fetch_archive(root, name, ver)?;
+        let stored = store_artifact(root, name, &a).unwrap_or_else(|_| a.clone());
+        if stored != a && a.starts_with(root.join("cache")) {
+            let _ = fs::remove_file(&a);
+        }
+        files.push(stored);
+    }
+    pacman::install_files(&files).map_err(|e| {
+        format!("{e}\nhint: a pinned version may need its older dependencies pinned too (name=version in pakt.conf)")
+    })
+}
+
+/// Refresh sync repos and upgrade the system (`pacman -Syu`), holding pins,
+/// then reconcile missing AUR/local packages and AUR upgrades.
+pub fn update(root: &Path, dry_run: bool, yes: bool) -> Res<()> {
+    let cfg = load_config(root)?;
+    let plan = make_plan(&cfg, false)?;
+    let installed = pacman::installed()?;
+    let repo = pacman::repo_names()?;
+    let active = cfg.active()?;
+    let mut pinned_ignore: Vec<String> = Vec::new();
+    let mut aur_names: Vec<String> = Vec::new();
+    for tok in &active {
+        if config::local_path(tok).is_some() {
+            continue;
+        }
+        let sp = config::spec(tok);
+        if sp.version.is_some() {
+            if installed.contains_key(sp.name) {
+                pinned_ignore.push(sp.name.to_string());
+            }
+            continue;
+        }
+        let is_aur = sp.forced_aur || !repo.contains(sp.name);
+        if is_aur && installed.contains_key(sp.name) {
+            aur_names.push(sp.name.to_string());
+        }
+    }
+    pinned_ignore.sort();
+    pinned_ignore.dedup();
+    aur_names.sort();
+    aur_names.dedup();
+
+    let aur_latest = if aur_names.is_empty() {
+        BTreeMap::new()
+    } else {
+        let (map, err) = aur::rpc_versions(&aur_names);
+        if let Some(e) = err {
+            return Err(format!("cannot check AUR versions: {e}"));
+        }
+        map
+    };
+    let mut aur_upgrades: Vec<(String, String, String)> = Vec::new();
+    for n in &aur_names {
+        if let (Some(latest), Some(old)) = (aur_latest.get(n), installed.get(n)) {
+            if versions::version_cmp(latest, old) == std::cmp::Ordering::Greater {
+                aur_upgrades.push((n.clone(), old.clone(), latest.clone()));
+            }
+        }
+    }
+    let svc = systemd::plan(&cfg)?;
+    let sh = shell::plan(&cfg)?;
+
+    println!("system upgrade: pacman -Syu");
+    if !pinned_ignore.is_empty() {
+        println!("hold      {}", pinned_ignore.join(", "));
+    }
+    for line in pacman::upgradable().unwrap_or_default() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if !pinned_ignore.iter().any(|p| p == first) {
+            println!("upgrade   {line}");
+        }
+    }
+    print_installs(&plan);
+    for (n, o, nw) in &aur_upgrades {
+        println!("upgrade   {n} {o} -> {nw} (AUR)");
+    }
+    if svc.dirty {
+        systemd::print_plan(&svc);
+    }
+    if sh.dirty {
+        println!("shell     {}", sh.summary());
+    }
+    print_extra_hint(&plan);
+    if dry_run {
+        return Ok(());
+    }
+    let mut needs = preflight::needs_for_plan(&cfg, &plan, true);
+    needs.aur_build = needs.aur_build || !aur_upgrades.is_empty();
+    needs.curl = needs.curl || !aur_names.is_empty();
+    preflight::check_tools(&needs)?;
+    preflight::check_plan(&cfg, &plan, true)?;
+    preflight::check_disk(root)?;
+    let (free, footprint) = preflight::disk_report(root);
+    if let Some(f) = free {
+        println!("disk: {} free, pakt footprint {}", human(f), human(footprint));
+    } else {
+        println!("disk: free space unavailable, pakt footprint {}", human(footprint));
+    }
+    if !confirm("Update?", yes) {
+        println!("aborted.");
+        return Ok(());
+    }
+    ensure_dirs(root)?;
+    let before = State::capture()?;
+    before.save(&root.join("state.prev"))?;
+
+    pacman::upgrade(&pinned_ignore, &plan.missing_repo)?;
+    let mut built_archives: Vec<PathBuf> = Vec::new();
+    let mut visited = BTreeSet::new();
+    for (name, _) in &plan.missing_aur {
+        let built = aur::build_install(name, root, &mut visited)?;
+        built_archives.extend(built);
+    }
+    for (name, _, _) in &aur_upgrades {
+        let built = aur::build_install(name, root, &mut visited)?;
+        built_archives.extend(built);
+    }
+    for (_name, dir, _ver) in &plan.missing_local {
+        let built = local::build_install(dir, root, &mut visited)?;
+        built_archives.extend(built);
+    }
+    install_pinned(root, &plan.pinned)?;
+    if !cfg.services.is_empty() {
+        systemd::apply(&cfg)?;
+    }
+    if sh.dirty {
+        shell::apply(&cfg)?;
+    }
+    let after = State::capture()?;
+    after.save(&root.join("state"))?;
+    record_after(root, &before, &after, &built_archives);
+    cleanup_build(root);
+    let fresh: Vec<String> = after
+        .packages
+        .keys()
+        .filter(|n| !before.packages.contains_key(*n))
+        .cloned()
+        .collect();
+    let _ = crate::info::suggest_optional_deps(&fresh);
+    println!("updated.");
+    Ok(())
+}
+
+/// `pakt clean`: drop temporary build dirs, download cache, stale archives and
+/// legacy symlink views while keeping current/previous/pinned versions rollback-safe.
+pub fn clean(root: &Path, dry_run: bool, yes: bool, all: bool) -> Res<()> {
+    let installed = pacman::installed().unwrap_or_default();
+    let prev = State::load(&root.join("state.prev")).ok();
+    let cfg = load_config(root).ok();
+    let mut pinned: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if let Some(c) = &cfg {
+        if let Ok(active) = c.active() {
+            for tok in &active {
+                if config::local_path(tok).is_some() {
+                    continue;
+                }
+                let sp = config::spec(tok);
+                if let Some(v) = sp.version {
+                    pinned.entry(sp.name.to_string()).or_default().insert(v.to_string());
+                }
+            }
+        }
+    }
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for sub in ["build", "cache"] {
+        let dir = root.join(sub);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                targets.push(e.path());
+            }
+        }
+    }
+    let pkg_root = root.join("packages");
+    if let Ok(rd) = fs::read_dir(&pkg_root) {
+        for e in rd.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() {
+                targets.push(dir);
+                continue;
+            }
+            if all {
+                targets.push(dir);
+                continue;
+            }
+            let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let mut keep = BTreeSet::new();
+            if let Some(v) = installed.get(&name) {
+                keep.insert(v.clone());
+            }
+            if let Some(s) = &prev {
+                if let Some(p) = s.packages.get(&name) {
+                    keep.insert(p.version.clone());
+                }
+            }
+            if let Some(vs) = pinned.get(&name) {
+                keep.extend(vs.iter().cloned());
+            }
+            if keep.is_empty() {
+                targets.push(dir);
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if fname == "root" && p.is_dir() {
+                        targets.push(p);
+                        continue;
+                    }
+                    if pacman::is_pkg_archive(&p) {
+                        if let Some(v) = versions::version_of_archive(&p, &name) {
+                            if !keep.contains(&v) {
+                                targets.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    let count = targets.len();
+    let bytes: u64 = targets.iter().map(|p| path_size(p)).sum();
+    if count == 0 {
+        println!("nothing to clean.");
+        return Ok(());
+    }
+    println!("clean plan: {} item(s), {}", count, human(bytes));
+    if dry_run {
+        for p in targets.iter().take(30) {
+            println!("  {}", p.display());
+        }
+        if count > 30 {
+            println!("  ... {} more", count - 30);
+        }
+        return Ok(());
+    }
+    if all {
+        println!("note: --all removes cached archives (rollback/downgrade archives may be lost)");
+    }
+    if !confirm(&format!("Remove {} item(s)?", count), yes) {
+        println!("aborted.");
+        return Ok(());
+    }
+    for p in &targets {
+        let res = if p.is_dir() {
+            fs::remove_dir_all(p)
+        } else {
+            fs::remove_file(p)
+        };
+        res.map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
+    }
+    // Remove now-empty package directories.
+    if let Ok(rd) = fs::read_dir(&pkg_root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if let Ok(mut it) = fs::read_dir(&p) {
+                    if it.next().is_none() {
+                        let _ = fs::remove_dir(&p);
+                    }
+                }
+            }
+        }
+    }
+    println!("cleaned {} item(s), freed {}.", count, human(bytes));
+    Ok(())
+}
+
+fn path_size(p: &Path) -> u64 {
+    if p.is_dir() {
+        dir_size(p)
+    } else {
+        fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0)
+    }
 }
 
 /// Remove explicitly installed packages that are not declared in the config.
@@ -606,7 +945,7 @@ pub(crate) fn human(mut n: u64) -> String {
     }
 }
 
-fn dir_size(p: &Path) -> u64 {
+pub(crate) fn dir_size(p: &Path) -> u64 {
     let mut total = 0u64;
     let Ok(rd) = fs::read_dir(p) else { return 0 };
     for e in rd.flatten() {

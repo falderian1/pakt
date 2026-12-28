@@ -35,7 +35,24 @@ impl fmt::Display for ConfigError {
 pub struct Config {
     pub uses: Vec<(String, usize)>,
     pub groups: Vec<(String, Vec<String>)>,
+    pub services: Vec<ServiceSpec>,
+    pub aliases: Vec<(String, String)>,
+    pub bashrc: Vec<String>,
     pub warnings: Vec<ConfigError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ServiceAction {
+    Enable,
+    Disable,
+    Mask,
+    Unmask,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceSpec {
+    pub action: ServiceAction,
+    pub unit: String,
 }
 
 impl Config {
@@ -44,12 +61,18 @@ impl Config {
         let mut warnings = Vec::new();
         let mut uses: Vec<(String, usize)> = Vec::new();
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut services: Vec<ServiceSpec> = Vec::new();
+        let mut aliases: Vec<(String, String)> = Vec::new();
+        let mut bashrc: Vec<String> = Vec::new();
 
         #[derive(Clone)]
         enum St {
             Top,
             Use(usize),
             Group(usize, usize), // group index, open line
+            Services(usize),
+            Aliases(usize),
+            Bashrc(usize),
         }
         let mut st = St::Top;
 
@@ -74,6 +97,88 @@ impl Config {
 
         for (i, raw) in src.lines().enumerate() {
             let line = i + 1;
+            // Raw line-oriented blocks: aliases / bashrc.
+            match &st {
+                St::Aliases(open) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if trimmed == "}" {
+                        st = St::Top;
+                        continue;
+                    }
+                    match parse_alias_line(trimmed) {
+                        Ok((name, value)) => {
+                            if let Some((_, old)) = aliases.iter().find(|(n, _)| n == &name) {
+                                warnings.push(ConfigError::new(
+                                    line,
+                                    format!("alias '{name}' redefined (was '{old}')"),
+                                ));
+                                aliases.retain(|(n, _)| n != &name);
+                            }
+                            aliases.push((name, value));
+                        }
+                        Err(msg) => errors.push(ConfigError::new(line, msg)),
+                    }
+                    let _ = open;
+                    continue;
+                }
+                St::Bashrc(open) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if trimmed == "}" {
+                        st = St::Top;
+                        continue;
+                    }
+                    bashrc.push(trimmed.to_string());
+                    let _ = open;
+                    continue;
+                }
+                St::Services(open) => {
+                    let code = strip_comment(raw);
+                    let toks = tokenize(code);
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    if toks[0] == "}" {
+                        st = St::Top;
+                        if toks.len() > 1 {
+                            errors.push(ConfigError::new(line, "trailing tokens after '}'"));
+                        }
+                        continue;
+                    }
+                    let action = match parse_service_action(&toks[0]) {
+                        Some(a) => a,
+                        None => {
+                            errors.push(ConfigError::new(
+                                line,
+                                format!(
+                                    "unknown service action '{}' (expected enable, disable, mask, unmask)",
+                                    toks[0]
+                                ),
+                            ));
+                            continue;
+                        }
+                    };
+                    if toks.len() < 2 {
+                        errors.push(ConfigError::new(line, format!("service '{}' needs a unit name", toks[0])));
+                    }
+                    for u in toks.iter().skip(1) {
+                        if !valid_unit(u) {
+                            errors.push(ConfigError::new(line, format!("invalid unit name '{u}'")));
+                        } else {
+                            services.push(ServiceSpec { action, unit: u.clone() });
+                        }
+                    }
+                    let _ = open;
+                    continue;
+                }
+                _ => {}
+            }
+
             let code = strip_comment(raw);
             let toks = tokenize(code);
             if toks.is_empty() {
@@ -120,8 +225,36 @@ impl Config {
                                 }
                                 st = St::Group(groups.len() - 1, line);
                             }
+                            "services" | "aliases" | "bashrc" => {
+                                let block = toks[k].as_str();
+                                k += 1;
+                                if toks.get(k).map(String::as_str) != Some("{") {
+                                    errors.push(ConfigError::new(line, format!("expected '{{' after '{block}'")));
+                                    break;
+                                }
+                                k += 1;
+                                st = match block {
+                                    "services" => St::Services(line),
+                                    "aliases" => St::Aliases(line),
+                                    _ => St::Bashrc(line),
+                                };
+                                if k < toks.len() {
+                                    // Allow single-line empty blocks: `aliases { }`
+                                    if toks.get(k).map(String::as_str) == Some("}") {
+                                        st = St::Top;
+                                        k += 1;
+                                        if k < toks.len() {
+                                            errors.push(ConfigError::new(line, "trailing tokens after '}'"));
+                                            break;
+                                        }
+                                    } else {
+                                        errors.push(ConfigError::new(line, format!("'{block}' block must start on its own line")));
+                                        break;
+                                    }
+                                }
+                            }
                             other => {
-                                errors.push(ConfigError::new(line, format!("unknown keyword '{other}' (expected 'use' or 'group')")));
+                                errors.push(ConfigError::new(line, format!("unknown keyword '{other}' (expected 'use', 'group', 'services', 'aliases' or 'bashrc')")));
                                 break;
                             }
                         }
@@ -160,14 +293,20 @@ impl Config {
                         }
                         let _ = open;
                     }
+                    St::Services(_) | St::Aliases(_) | St::Bashrc(_) => {
+                        // handled by the raw-block branch above; unreachable here
+                        break;
+                    }
                 }
             }
         }
-        if let St::Use(open) = st {
-            errors.push(ConfigError::new(open, "unbalanced '{': 'use' block is never closed"));
-        }
-        if let St::Group(_, open) = st {
-            errors.push(ConfigError::new(open, "unbalanced '{': group block is never closed"));
+        match st {
+            St::Use(open) => errors.push(ConfigError::new(open, "unbalanced '{': 'use' block is never closed")),
+            St::Group(_, open) => errors.push(ConfigError::new(open, "unbalanced '{': group block is never closed")),
+            St::Services(open) => errors.push(ConfigError::new(open, "unbalanced '{': 'services' block is never closed")),
+            St::Aliases(open) => errors.push(ConfigError::new(open, "unbalanced '{': 'aliases' block is never closed")),
+            St::Bashrc(open) => errors.push(ConfigError::new(open, "unbalanced '{': 'bashrc' block is never closed")),
+            St::Top => {}
         }
 
         // semantic checks
@@ -188,7 +327,7 @@ impl Config {
         warnings.dedup_by(|a, b| a.line == b.line && a.message == b.message);
 
         if errors.is_empty() {
-            Ok(Config { uses, groups, warnings })
+            Ok(Config { uses, groups, services, aliases, bashrc, warnings })
         } else {
             Err(errors)
         }
@@ -277,6 +416,51 @@ pub fn valid_name(s: &str, allow_dash: bool) -> bool {
     !s.is_empty()
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || (allow_dash && c == '-'))
         && !s.starts_with('-')
+}
+
+fn parse_service_action(s: &str) -> Option<ServiceAction> {
+    Some(match s {
+        "enable" => ServiceAction::Enable,
+        "disable" => ServiceAction::Disable,
+        "mask" => ServiceAction::Mask,
+        "unmask" => ServiceAction::Unmask,
+        _ => return None,
+    })
+}
+
+fn valid_unit(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '_' | '.' | ':' | '-'))
+}
+
+fn parse_alias_line(line: &str) -> Result<(String, String), String> {
+    let Some((name, value)) = line.split_once('=') else {
+        return Err("expected alias NAME=VALUE".into());
+    };
+    let name = name.trim();
+    let value = value.trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        || name.starts_with('-')
+    {
+        return Err(format!("invalid alias name '{name}'"));
+    }
+    if value.is_empty() {
+        return Err(format!("alias '{name}' has an empty value"));
+    }
+    Ok((name.to_string(), value.to_string()))
+}
+
+pub fn service_action_str(a: ServiceAction) -> &'static str {
+    match a {
+        ServiceAction::Enable => "enable",
+        ServiceAction::Disable => "disable",
+        ServiceAction::Mask => "mask",
+        ServiceAction::Unmask => "unmask",
+    }
 }
 
 pub fn validate_pkg(tok: &str) -> Result<(), String> {
@@ -370,6 +554,7 @@ fn leading_ws(s: &str) -> &str {
 }
 
 /// Replace the `use { ... }` statement with the given active groups.
+/// Keeps comments found in the replaced statement.
 pub fn edit_use(src: &str, groups: &[String]) -> String {
     let mut lines: Vec<String> = src.lines().map(String::from).collect();
     let new_stmt = format!("use {{ {} }}", groups.join(" "));
@@ -392,7 +577,24 @@ pub fn edit_use(src: &str, groups: &[String]) -> String {
     }
     match (start, end) {
         (Some(s), Some(e)) => {
-            lines.splice(s..=e, [new_stmt]);
+            let indent = leading_ws(&lines[s]).to_string();
+            let mut repl: Vec<String> = Vec::new();
+            let inline = lines[s].find('#').map(|i| lines[s][i..].trim_end().to_string());
+            let mut stmt = format!("{indent}{new_stmt}");
+            if let Some(c) = inline {
+                stmt.push_str("  ");
+                stmt.push_str(&c);
+            }
+            repl.push(stmt);
+            for l in lines.iter().take(e + 1).skip(s + 1) {
+                if let Some(i) = l.find('#') {
+                    let c = l[i..].trim_end();
+                    if !c.is_empty() {
+                        repl.push(format!("{indent}{c}"));
+                    }
+                }
+            }
+            lines.splice(s..=e, repl);
         }
         _ => {
             lines.insert(0, new_stmt);
@@ -502,7 +704,15 @@ pub fn edit_remove(src: &str, targets: &[String]) -> Result<(String, usize), Str
     let mut removed = 0usize;
     let mut out_lines = Vec::new();
     let mut in_group = false;
+    let mut in_block = false;
     for line in src.lines() {
+        if in_block {
+            out_lines.push(line.to_string());
+            if line.trim() == "}" {
+                in_block = false;
+            }
+            continue;
+        }
         let (code, comment) = match line.find('#') {
             Some(i) => (&line[..i], Some(&line[i..])),
             None => (line, None),
@@ -512,9 +722,17 @@ pub fn edit_remove(src: &str, targets: &[String]) -> Result<(String, usize), Str
             out_lines.push(line.to_string());
             continue;
         }
-        let is_use = !in_group && toks.first().map(String::as_str) == Some("use");
-        let is_group_header = !in_group && toks.first().map(String::as_str) == Some("group");
-        let is_close = in_group && toks.first().map(String::as_str) == Some("}");
+        let first = toks.first().map(String::as_str).unwrap_or("");
+        if !in_group && matches!(first, "services" | "aliases" | "bashrc") {
+            out_lines.push(line.to_string());
+            if !toks.iter().any(|t| t == "}") {
+                in_block = true;
+            }
+            continue;
+        }
+        let is_use = !in_group && first == "use";
+        let is_group_header = !in_group && first == "group";
+        let is_close = in_group && first == "}";
         let mut single_line_group = false;
         if is_group_header && toks.iter().any(|t| t == "}") {
             single_line_group = true;
@@ -586,7 +804,15 @@ pub fn edit_pin(src: &str, name: &str, version: Option<&str>) -> Result<(String,
     let mut changed = 0usize;
     let mut out_lines = Vec::new();
     let mut in_group = false;
+    let mut in_block = false;
     for line in src.lines() {
+        if in_block {
+            out_lines.push(line.to_string());
+            if line.trim() == "}" {
+                in_block = false;
+            }
+            continue;
+        }
         let (code, comment) = match line.find('#') {
             Some(i) => (&line[..i], Some(&line[i..])),
             None => (line, None),
@@ -596,9 +822,17 @@ pub fn edit_pin(src: &str, name: &str, version: Option<&str>) -> Result<(String,
             out_lines.push(line.to_string());
             continue;
         }
-        let is_use = !in_group && toks.first().map(String::as_str) == Some("use");
-        let is_group_header = !in_group && toks.first().map(String::as_str) == Some("group");
-        let is_close = in_group && toks.first().map(String::as_str) == Some("}");
+        let first = toks.first().map(String::as_str).unwrap_or("");
+        if !in_group && matches!(first, "services" | "aliases" | "bashrc") {
+            out_lines.push(line.to_string());
+            if !toks.iter().any(|t| t == "}") {
+                in_block = true;
+            }
+            continue;
+        }
+        let is_use = !in_group && first == "use";
+        let is_group_header = !in_group && first == "group";
+        let is_close = in_group && first == "}";
         let single_line_group = is_group_header && toks.iter().any(|t| t == "}");
         if is_use || is_close {
             out_lines.push(line.to_string());
@@ -855,4 +1089,44 @@ group aur {
         assert!(!out.contains("helix"));
     }
 
+    #[test]
+    fn parses_services_aliases_bashrc() {
+        let src = "use { base }\ngroup base { a }\nservices {\n  enable docker.service\n  disable bluetooth\n  mask bad@.service\n}\naliases {\n  ll=ls -l\n  gs=git status\n}\nbashrc {\n  export EDITOR=helix\n  alias_room=$(echo hi)\n}\n";
+        let c = Config::parse(src).unwrap();
+        assert_eq!(c.services.len(), 3);
+        assert_eq!(c.services[0].action, ServiceAction::Enable);
+        assert_eq!(c.services[0].unit, "docker.service");
+        assert_eq!(c.services[1].action, ServiceAction::Disable);
+        assert_eq!(c.services[2].action, ServiceAction::Mask);
+        assert_eq!(c.aliases, vec![("ll".into(), "ls -l".into()), ("gs".into(), "git status".into())]);
+        assert_eq!(c.bashrc, vec!["export EDITOR=helix", "alias_room=$(echo hi)"]);
+        assert!(Config::parse("services {\n enable\n}\n").is_err());
+        assert!(Config::parse("services {\n start foo\n}\n").is_err());
+        assert!(Config::parse("aliases {\n not-an-alias\n}\n").is_err());
+    }
+
+    #[test]
+    fn edits_skip_extra_blocks() {
+        let src = "use { base }\ngroup base {\n  a\n}\nservices {\n  enable a.service\n}\naliases {\n  a=echo a\n}\nbashrc {\n  a=1\n}\n";
+        // Removing a must not touch service/alias/bashrc lines that mention a.
+        let (out, n) = edit_remove(src, &["a".into()]).unwrap();
+        assert_eq!(n, 1);
+        assert!(out.contains("enable a.service"));
+        assert!(out.contains("a=echo a"));
+        assert!(out.contains("a=1"));
+        let c = Config::parse(&out).unwrap();
+        assert_eq!(c.group("base").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn edit_use_preserves_comments() {
+        let src = "# top\nuse { base }  # active groups\ngroup base { a }\n";
+        let out = edit_use(src, &["base".into(), "kde".into()]);
+        assert!(out.contains("use { base kde }  # active groups"));
+        assert!(out.contains("# top"));
+        let src2 = "use {\n  # keep me\n  base\n}\ngroup base { a }\n";
+        let out2 = edit_use(src2, &["base".into()]);
+        assert!(out2.contains("# keep me"));
+        assert!(out2.contains("use { base }"));
+    }
 }

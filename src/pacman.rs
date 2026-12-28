@@ -28,9 +28,63 @@ pub fn repo_names() -> Res<BTreeSet<String>> {
     Ok(out(pacman().arg("-Slq"))?.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
-/// Interactive search (`pacman -Ss <terms...>`).
-pub fn search(terms: &[String]) -> Res<()> {
-    run(pacman().arg("-Ss").arg("--").args(terms))
+/// System upgrade (`pacman -Syu`), ignoring pinned packages, optionally adding packages.
+pub fn upgrade(ignore: &[String], install: &[String]) -> Res<()> {
+    let mut c = privileged("pacman", true);
+    c.args(["-Syu", "--noconfirm"]);
+    if !ignore.is_empty() {
+        c.arg("--ignore");
+        c.arg(ignore.join(","));
+    }
+    if !install.is_empty() {
+        c.arg("--needed").arg("--");
+        c.args(install);
+    }
+    run(&mut c)
+}
+
+/// Available updates (`pacman -Qu`), options already synced.
+pub fn upgradable() -> Res<Vec<String>> {
+    let o = Command::new("pacman")
+        .env("LC_ALL", "C")
+        .arg("-Qu")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run pacman: {e}"))?;
+    Ok(String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// Interactive search (`pacman -Ss <terms...>`). Returns raw text, empty when no matches.
+pub fn search(terms: &[String]) -> Res<String> {
+    let o = Command::new("pacman")
+        .env("LC_ALL", "C")
+        .arg("-Ss")
+        .arg("--")
+        .args(terms)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run pacman: {e}"))?;
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    if o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        if !err.trim().is_empty() {
+            eprint!("{err}");
+        }
+        return Ok(stdout);
+    }
+    let err = String::from_utf8_lossy(&o.stderr);
+    if stdout.is_empty()
+        && (err.contains("no packages") || err.contains("no targets") || err.trim().is_empty())
+    {
+        return Ok(String::new());
+    }
+    Err(format!("pacman -Ss failed ({}): {}", o.status, err.trim()))
 }
 
 /// Install packages from repos (missing ones only).

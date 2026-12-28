@@ -31,6 +31,23 @@ group extra {
   floorp-bin vscodium-bin telegram-desktop-bin slack-desktop-bin
   aur:spotify
 }
+
+# Per-user systemd units (systemctl --user only; no system units):
+services {
+  enable pipewire.socket
+  disable bluetooth.service
+}
+
+# Managed shell block: aliases + raw bashrc lines (written to
+# ~/.config/pakt/shell.sh and sourced from ~/.bashrc).
+aliases {
+  ll=ls -l
+  gs=git status
+}
+
+bashrc {
+  export EDITOR=helix
+}
 ```
 
 Rules:
@@ -44,19 +61,26 @@ Rules:
 ## Commands
 
 ```
-pakt apply [-n] [-y] [--prune] [--rebuild-local]   install missing, build missing AUR/local (--prune also removes undeclared)
+pakt apply [-n] [-y] [--prune] [--rebuild-local]   install missing, build AUR/local, services/shell (--prune removes undeclared)
+pakt update [-n] [-y]                 pacman -Syu (pins held) + AUR/local upgrades + reconcile
+pakt upgrade                          alias for update
+pakt install [-g GROUP] [-y] <pkg>... add to config and install now
+pakt uninstall [-n] [-y] <pkg>...     remove from config and uninstall (pacman -Rns)
 pakt prune [-n|--dry-run] [-y|--yes]   remove explicitly installed packages not in config
-pakt status                            show install plan + count of undeclared explicit packages
+pakt status                            show what apply/update would do
+pakt preflight | doctor                check tools, conflicts, AUR names, disk, user config
+pakt clean [-n] [-y] [--all]           remove build dirs, download cache, stale archives
+pakt why <pkg>...                      declaration, install reason, reverse + forward deps
 pakt list [opts]                      declared packages: version, size, ↑ update, date, group
       --all --repo --aur --local --updates --missing --pinned
       --sort name|src|size|installed|latest|updated|group|update [--reverse]
-      --limit N | --top N   --filter TEXT | --grep TEXT   --tsv   --no-header --no-summary
+      --limit N | --top N   --filter TEXT | --grep TEXT   --tsv --json --no-header --no-summary
 pakt orphans [-n] [--remove] [-y]      list/remove orphaned dependency packages (pacman -Qdtq)
 pakt check                             validate pakt.conf
 pakt add [-g GROUP] <pkg>...           append packages to a group (default: base)
-pakt remove <pkg>...                   remove packages from every group
+pakt remove <pkg>...                   remove packages from every group (config only)
 pakt use <group>...                    rewrite the 'use' line
-pakt search [--aur|--repo] <term>...   official repos (pacman -Ss) + AUR (RPC search)
+pakt search [--aur|--repo] [--json] [--install] <term>...  official repos (pacman -Ss) + AUR (RPC search)
 pakt versions [--all] <pkg>...         list versions: installed, cached, Arch Linux Archive
 pakt pin <pkg>=<ver>...                pin exact versions in pakt.conf
 pakt unpin <pkg>...                    drop version pins
@@ -64,7 +88,7 @@ pakt downgrade [-y] <pkg>=<ver>...     pin + apply (downloads from ALA when not 
 pakt rollback [-y]                     replay the previous package set (state.prev)
 pakt files [--all|--paths] <pkg>...    directory summary (counts/sizes); --all full list, --paths bare file paths
 pakt usage [N]                         largest installed packages + pakt footprint
-pakt export [--force|--stdout]         write pakt.conf from the current explicit packages
+pakt export [--force|--stdout]         write pakt.conf from current explicit packages (keeps groups/pins/aur:/local:)
 pakt init                              write a starter pakt.conf
 pakt lsp                               LSP server for pakt.conf (editor completion)
 ```
@@ -75,23 +99,31 @@ pakt lsp                               LSP server for pakt.conf (editor completi
 
 ```
 pakt.conf                  single config (copy-paste between machines)
+pakt.conf.bak              previous config (written on every config edit/export)
 state                      last applied package set: name<TAB>version<TAB>E|D
 state.prev                 previous package set (undo point)
-packages/<name>/           cached .pkg.tar.zst + files manifest + root/ symlink view
+packages/<name>/           cached .pkg.tar.zst + files manifest (view generated on demand)
 recipes/                   generated PKGBUILDs (reserved)
-build/<name>/              temporary AUR build dirs (git clone + makepkg)
-logs/  cache/              reserved
+build/<name>/              temporary AUR/local build dirs (removed after apply)
+logs/  cache/              reserved / transient download cache (cleaned after use)
 ```
+
+Config edits are atomic (temp file + rename), keep the previous config as
+`pakt.conf.bak`, and `pakt use` preserves comments. Package archives are kept
+only for explicit/built packages (current + previous version); `pakt clean`
+removes old versions, build dirs and download cache. `--all` drops all caches.
 
 ## Apply flow
 
-1. Parse + validate config.
+1. Parse + validate config (syntax, conflicts, required tools, AUR names, disk).
 2. `pacman -Q` / `-Qqe` / `-Slq` → compute missing (repo vs AUR) and extra.
 3. Print plan, ask for confirmation (unless `-y`); save `state.prev`.
 4. `pacman -S --needed` missing repo packages.
 5. AUR: `git clone` PKGBUILD to `build/<name>`, resolve deps (`pacman -T`, official via pacman, others recursively AUR), run `makepkg --nodeps` inside rootless `bwrap` (`--ro-bind / /`, writable build dir, private `/tmp` + `HOME`), install with `pacman -U`.
 6. Only with `--prune` / `pakt prune`: `pacman -Rns` undeclared explicit packages.
-7. Save `state`, copy changed package archives into `packages/<name>/`, write `files` + symlink view `root/`.
+7. Reconcile per-user services (`systemctl --user`) and managed `.bashrc`/aliases.
+8. Save `state`, cache archives for explicit/built packages (current + previous
+   version), remove build dirs, print missing optional dependencies.
 
 Kernel, initramfs, hooks, scriptlets and keyring all stay pacman's job.
 
@@ -133,4 +165,4 @@ cargo test
 
 ## Not in scope (yet)
 
-Own package store/overlay, multi-version, isolated user profiles, generations/history, `/etc` or dotfiles management, btrfs snapshots, SQLite/FTS index, git transport.
+Own package store/overlay, multi-version, isolated user profiles, generations/history, `/etc` or dotfiles management (only user `.bashrc` managed block + aliases), system systemd units, btrfs snapshots, SQLite/FTS index, git transport.

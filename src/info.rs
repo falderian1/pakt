@@ -2,8 +2,8 @@
 //! and `pakt orphans` (unneeded dependency packages).
 
 use crate::apply;
+use crate::aur;
 use crate::config;
-use crate::json::{Json, Parser};
 use crate::pacman;
 use crate::state::State;
 use crate::util::{confirm, out, Res};
@@ -12,18 +12,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
-
-fn url_encode(s: &str) -> String {
-    let mut o = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
-            _ => o.push_str(&format!("%{b:02X}")),
-        }
-    }
-    o
-}
+use std::process::{Command, Stdio};
 
 fn month_num(m: &str) -> Option<u32> {
     let months = [
@@ -131,44 +120,20 @@ fn repo_versions(names: &[String]) -> BTreeMap<String, String> {
     if names.is_empty() {
         return BTreeMap::new();
     }
-    let mut cmd = Command::new("pacman");
-    cmd.env("LC_ALL", "C").arg("-Si").arg("--").args(names);
-    match out(&mut cmd) {
-        Ok(o) => parse_name_version_blocks(&o),
+    let o = Command::new("pacman")
+        .env("LC_ALL", "C")
+        .arg("-Si")
+        .arg("--")
+        .args(names)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match o {
+        // pacman exits non-zero if any one name is missing, but still prints
+        // the info blocks for the names it did find.
+        Ok(o) => parse_name_version_blocks(&String::from_utf8_lossy(&o.stdout)),
         Err(_) => BTreeMap::new(),
     }
-}
-
-fn aur_versions(names: &[String]) -> (BTreeMap<String, String>, Option<String>) {
-    if names.is_empty() {
-        return (BTreeMap::new(), None);
-    }
-    let mut url = String::from("https://aur.archlinux.org/rpc/v5/info?");
-    for (i, n) in names.iter().enumerate() {
-        if i > 0 {
-            url.push('&');
-        }
-        url.push_str("arg[]=");
-        url.push_str(&url_encode(n));
-    }
-    let body = match out(Command::new("curl").args(["-fsSL", "--max-time", "20", "--", &url])) {
-        Ok(b) => b,
-        Err(e) => return (BTreeMap::new(), Some(e)),
-    };
-    let mut map = BTreeMap::new();
-    if let Some(root) = Parser::new(&body).value() {
-        if let Some(Json::Arr(results)) = root.get("results") {
-            for r in results {
-                if let (Some(n), Some(v)) = (
-                    r.get("Name").and_then(Json::as_str),
-                    r.get("Version").and_then(Json::as_str),
-                ) {
-                    map.insert(n.to_string(), v.to_string());
-                }
-            }
-        }
-    }
-    (map, None)
 }
 
 pub(crate) struct Row {
@@ -334,7 +299,7 @@ pub(crate) fn gather(root: &Path, all: bool) -> Res<ListData> {
     let _ = &mut declared;
 
     let repo_latest = repo_versions(&repo_need);
-    let (aur_latest, aur_err) = aur_versions(&aur_need);
+    let (aur_latest, aur_err) = aur::rpc_versions(&aur_need);
     let aur_ok = aur_err.is_none();
     if let Some(e) = aur_err {
         eprintln!("pakt: warning: AUR version check failed ({e})");
@@ -359,7 +324,7 @@ pub(crate) fn gather(root: &Path, all: bool) -> Res<ListData> {
         } else if aur_latest.contains_key(name) {
             "aur"
         } else {
-            "local"
+            "?"
         };
         let latest_raw = if src == "local" {
             local_latest.clone()
@@ -388,6 +353,9 @@ pub(crate) fn gather(root: &Path, all: bool) -> Res<ListData> {
         }
         if local_err {
             notes.push("recipe missing".into());
+        }
+        if src == "?" && !forced_aur && !local_err && local_latest.is_none() && !member_local(&decls, name) {
+            notes.push("not in repo/AUR".into());
         }
         if inst.is_none() {
             notes.push("not installed".into());
@@ -541,6 +509,7 @@ struct ListOpts {
     no_header: bool,
     no_summary: bool,
     tsv: bool,
+    json: bool,
 }
 
 fn take_val(rest: &[String], i: &mut usize, arg: &str) -> Res<String> {
@@ -567,6 +536,7 @@ fn parse_list_opts(rest: &[String]) -> Res<ListOpts> {
         no_header: false,
         no_summary: false,
         tsv: false,
+        json: false,
     };
     let mut i = 0;
     while i < rest.len() {
@@ -584,6 +554,11 @@ fn parse_list_opts(rest: &[String]) -> Res<ListOpts> {
             "--no-summary" | "-q" | "--quiet" => o.no_summary = true,
             "--tsv" => {
                 o.tsv = true;
+                o.no_header = true;
+                o.no_summary = true;
+            }
+            "--json" => {
+                o.json = true;
                 o.no_header = true;
                 o.no_summary = true;
             }
@@ -638,6 +613,11 @@ pub fn list(root: &Path, rest: &[String]) -> Res<()> {
         rows.truncate(n);
     }
 
+    if o.json {
+        print_rows_json(&rows);
+        return Ok(());
+    }
+
     if o.tsv {
         for r in &rows {
             println!(
@@ -683,6 +663,49 @@ pub fn list(root: &Path, rest: &[String]) -> Res<()> {
         println!("note: {}", parts.join(", "));
     }
     Ok(())
+}
+
+/// JSON string escaping for `list --json`.
+fn json_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn print_rows_json(rows: &[Row]) {
+    println!("[");
+    for (i, r) in rows.iter().enumerate() {
+        let comma = if i + 1 == rows.len() { "" } else { "," };
+        println!(
+            "  {{\"name\":{},\"src\":{},\"installed\":{},\"size\":{},\"size_bytes\":{},\"latest\":{},\"date\":{},\"group\":{},\"note\":{},\"update\":{},\"missing\":{},\"pinned\":{}}}{}",
+            json_escape(&r.name),
+            json_escape(r.src),
+            json_escape(&r.installed),
+            json_escape(&r.size),
+            r.size_bytes,
+            json_escape(&r.latest),
+            json_escape(&r.date),
+            json_escape(&r.group),
+            json_escape(&r.note),
+            r.update,
+            r.missing,
+            r.pinned,
+            comma
+        );
+    }
+    println!("]");
 }
 
 /// `pakt orphans [-n|--dry-run] [--remove|-r] [-y|--yes]`
@@ -738,6 +761,186 @@ pub fn orphans(root: &Path, rest: &[String]) -> Res<()> {
     pacman::remove(&names)?;
     State::capture()?.save(&root.join("state"))?;
     println!("removed {} orphaned package(s).", names.len());
+    Ok(())
+}
+
+fn package_fields(name: &str) -> Res<BTreeMap<String, String>> {
+    let o = Command::new("pacman")
+        .env("LC_ALL", "C")
+        .arg("-Qi")
+        .arg("--")
+        .arg(name)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run pacman: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("package '{name}' is not installed"));
+    }
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut map = BTreeMap::new();
+    let mut last = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !last.is_empty() {
+                let e = map.entry(last.clone()).or_insert_with(String::new);
+                if !e.is_empty() {
+                    e.push(' ');
+                }
+                e.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim().to_string();
+            map.insert(k.clone(), v.trim().to_string());
+            last = k;
+        }
+    }
+    Ok(map)
+}
+
+fn parse_optional_deps(out: &str) -> Vec<(String, String)> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut in_opt = false;
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            in_opt = false;
+            current.clear();
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if in_opt && !current.is_empty() {
+                let t = line.trim();
+                if !t.is_empty() && !t.contains("[installed]") {
+                    result.push((current.clone(), t.to_string()));
+                }
+            }
+            continue;
+        }
+        in_opt = false;
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim() {
+                "Name" => current = v.trim().to_string(),
+                "Optional Deps" => {
+                    in_opt = true;
+                    let t = v.trim();
+                    if !t.is_empty() && !t.contains("[installed]") && !current.is_empty() {
+                        result.push((current.clone(), t.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+/// Print missing optional dependencies for newly installed packages.
+pub fn suggest_optional_deps(names: &[String]) -> Res<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let o = Command::new("pacman")
+        .env("LC_ALL", "C")
+        .arg("-Qi")
+        .arg("--")
+        .args(names)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run pacman: {e}"))?;
+    if !o.status.success() {
+        return Ok(());
+    }
+    let deps = parse_optional_deps(&String::from_utf8_lossy(&o.stdout));
+    if deps.is_empty() {
+        return Ok(());
+    }
+    println!("\noptional dependencies not installed:");
+    for (pkg, opt) in deps.iter().take(25) {
+        println!("  {pkg}: {opt}");
+    }
+    if deps.len() > 25 {
+        println!("  ... {} more", deps.len() - 25);
+    }
+    Ok(())
+}
+
+/// `pakt why <pkg>...`: declaration/group, install reason, reverse and forward deps.
+pub fn why(root: &Path, rest: &[String]) -> Res<()> {
+    if rest.is_empty() {
+        return Err("usage: pakt why <pkg>...".into());
+    }
+    let installed = pacman::installed()?;
+    let cfg = apply::load_config(root).ok();
+    let mut decls: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+    if let Some(c) = &cfg {
+        let active_groups: BTreeSet<String> = c.use_names().iter().map(|s| s.to_string()).collect();
+        for (g, pkgs) in &c.groups {
+            for tok in pkgs {
+                let name = config::resolved_name(tok);
+                decls
+                    .entry(name)
+                    .or_default()
+                    .push((g.clone(), tok.clone(), active_groups.contains(g)));
+            }
+        }
+    }
+    for raw in rest {
+        let target = if installed.contains_key(raw) || decls.contains_key(raw) {
+            raw.clone()
+        } else {
+            match apply::resolve_installed(raw) {
+                Ok(n) => n,
+                Err(_) => {
+                    let matches: Vec<&String> = decls
+                        .keys()
+                        .filter(|k| k.starts_with(raw) || k.contains(raw))
+                        .collect();
+                    if matches.len() == 1 {
+                        matches[0].clone()
+                    } else {
+                        return Err(format!("package '{raw}' is not installed or declared"));
+                    }
+                }
+            }
+        };
+        println!("{target}");
+        if let Some(entries) = decls.get(&target) {
+            for (g, tok, active) in entries {
+                println!(
+                    "  declared: group {}{} (token {})",
+                    g,
+                    if *active { "" } else { " [inactive]" },
+                    tok
+                );
+            }
+        } else {
+            println!("  declared: no");
+        }
+        match package_fields(&target) {
+            Ok(fields) => {
+                let ver = fields.get("Version").map(String::as_str).unwrap_or("?");
+                let reason = fields.get("Install Reason").map(String::as_str).unwrap_or("?");
+                println!("  installed: {ver} — {reason}");
+                let req = fields.get("Required By").map(String::as_str).unwrap_or("None");
+                println!("  required by: {req}");
+                let dep = fields.get("Depends On").map(String::as_str).unwrap_or("None");
+                println!("  depends on: {dep}");
+                if let Some(opt) = fields.get("Optional Deps") {
+                    if !opt.is_empty() {
+                        println!("  optional deps: {opt}");
+                    }
+                }
+            }
+            Err(_) => println!("  installed: no"),
+        }
+    }
     Ok(())
 }
 
