@@ -1,0 +1,36 @@
+# bash completion for pakt — install: pakt completions bash > ~/.local/share/bash-completion/completions/pakt
+_pakt_comp() {
+  local cur prev cmd i
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  cmd=""
+  for ((i=1; i<COMP_CWORD; i++)); do
+    case "${COMP_WORDS[i]}" in
+      apply|prune|status|check|list|orphans|add|remove|use|search|versions|pin|unpin|downgrade|rollback|files|usage|export|init|version|help|lsp|completions)
+        cmd="${COMP_WORDS[i]}"; break;;
+    esac
+  done
+  if [ -z "$cmd" ]; then
+    COMPREPLY=( $(compgen -W "apply prune status check list orphans add remove use search versions pin unpin downgrade rollback files usage export init version help lsp completions" -- "$cur") )
+    return
+  fi
+  case "$cmd" in
+    use)
+      COMPREPLY=( $(compgen -W "$(pakt __complete groups 2>/dev/null)" -- "$cur") ) ;;
+    add)
+      if [ "$prev" = "-g" ] || [ "$prev" = "--group" ]; then
+        COMPREPLY=( $(compgen -W "$(pakt __complete groups 2>/dev/null)" -- "$cur") )
+      else
+        COMPREPLY=( $(compgen -W "$(pakt __complete repo 2>/dev/null)" -- "$cur") )
+      fi ;;
+    remove|pin|unpin|versions|downgrade|files)
+      COMPREPLY=( $(compgen -W "$(pakt __complete packages 2>/dev/null)" -- "$cur") ) ;;
+    apply|prune|rollback)
+      COMPREPLY=( $(compgen -W "-n --dry-run -y --yes --prune --rebuild-local" -- "$cur") ) ;;
+    list)
+      COMPREPLY=( $(compgen -W "--all --repo --aur --local --updates --missing --pinned --sort --reverse --limit --top --filter --grep --tsv --no-header --no-summary" -- "$cur") ) ;;
+    orphans)
+      COMPREPLY=( $(compgen -W "-n --dry-run --remove -y --yes" -- "$cur") ) ;;
+  esac
+}
+complete -F _pakt_comp pakt
