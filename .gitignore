@@ -1,0 +1,15 @@
+# Cargo / Rust build output
+target/
+**/*.crate
+
+# Packaged binaries / release artefacts
+*.pkg.tar.zst
+*.tar.xz
+
+# Editors / IDE files (optional)
+.vscode/
+*.swp
+*.swo
+
+# Local / temporary config that should stay personal
+.local/
