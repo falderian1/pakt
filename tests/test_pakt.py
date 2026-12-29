@@ -195,6 +195,26 @@ class PaktTest(unittest.TestCase):
             0,
         )
 
+    def test_search_falls_back_to_aur(self):
+        import importlib.machinery, importlib.util, io, contextlib, types
+
+        spec = importlib.util.spec_from_loader("paktmod", importlib.machinery.SourceFileLoader("paktmod", str(PAKT)))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        m.aur_rpc = lambda url: {"results": [{"Name": "floorp-bin", "Version": "12.21.6-1"}]}
+        real_run = m.subprocess.run
+        m.subprocess.run = lambda cmd, **kw: types.SimpleNamespace(stdout="", returncode=1) if cmd[0] == "pacman" else real_run(cmd, **kw)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            m.cmd_search(["floorp"])
+        out = buf.getvalue()
+        assert ":: AUR" in out, out
+        assert "aur/floorp-bin 12.21.6-1" in out, out
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            m.cmd_search(["--repo", "floorp"])
+        assert "aur/" not in buf.getvalue()
+
     def test_doctor_reports_all_errors(self):
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "pakt.conf").write_text("use { base gnmo }\ngroup base {\n  a b;c\n  -bad\n")
@@ -354,7 +374,7 @@ class PaktTest(unittest.TestCase):
         self.assertIn("use { base }", out)
         self.assertIn("  helix", out)
         self.assertIn("  aur:spotify", out)
-        out = self.pakt("search", "fake").stdout
+        out = self.pakt("search", "fake", "--repo").stdout
         self.assertIn("repo/fake", out)
 
 

@@ -44,6 +44,42 @@ def warn(msg):
     print(f"pakt: {msg}", file=sys.stderr)
 
 
+def _tty():
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(text, code):
+    return f"\x1b[{code}m{text}\x1b[0m" if _tty() else text
+
+
+def bold(t):
+    return c(t, "1")
+
+
+def dim(t):
+    return c(t, "2")
+
+
+def red(t):
+    return c(t, "31")
+
+
+def green(t):
+    return c(t, "32")
+
+
+def yellow(t):
+    return c(t, "33")
+
+
+def blue(t):
+    return c(t, "34")
+
+
+def cyan(t):
+    return c(t, "36")
+
+
 def is_root():
     return os.geteuid() == 0
 
@@ -869,21 +905,21 @@ def make_plan(cfg, rebuild_local=False):
 
 def print_plan(p):
     if p.repo:
-        print("install (repo):", " ".join(p.repo))
+        print(bold("install (repo):"), " ".join(p.repo))
     if p.aur:
-        print("install (AUR): ", " ".join(p.aur))
+        print(bold("install (AUR): "), " ".join(p.aur))
     if p.local:
-        print("install (local):")
+        print(bold("install (local):"))
         for t in p.local:
             print(" ", t)
     if p.pinned:
-        print("install (pinned):")
+        print(bold("install (pinned):"))
         for n, v, _ in p.pinned:
             print(f"  {n}={v}")
     if p.pinned_nosrc:
-        print("pinned, no cached archive (download manually):", " ".join(f"{n}={v}" for n, v in p.pinned_nosrc))
+        print(yellow("pinned, no cached archive (download manually):"), " ".join(f"{n}={v}" for n, v in p.pinned_nosrc))
     if p.extra:
-        print("extra (explicit, not declared):", " ".join(p.extra))
+        print(yellow("extra (explicit, not declared):"), " ".join(p.extra))
 
 
 def services_pending(cfg):
@@ -1130,13 +1166,13 @@ def cmd_status(args):
     print_plan(p)
     svc = services_pending(cfg)
     for act, unit in svc:
-        print(f"service: systemctl --user {act} {unit}")
+        print(bold("service:"), f"systemctl --user {act} {unit}")
     if shell_pending(cfg):
-        print(f"shell: write {SHELL_SH}")
+        print(bold("shell:"), f"write {SHELL_SH}")
         if not bashrc_imports():
-            print(f"shell: {shell_hint()}")
+            print(bold("shell:"), shell_hint())
     if p.empty() and not p.extra and not svc and not shell_pending(cfg):
-        print("up to date")
+        print(green("up to date"))
 
 
 def cmd_apply(args):
@@ -1160,15 +1196,15 @@ def cmd_apply(args):
     print_plan(p)
     svc = services_pending(cfg)
     for act, unit in svc:
-        print(f"service: systemctl --user {act} {unit}")
+        print(bold("service:"), f"systemctl --user {act} {unit}")
     shell_need = shell_pending(cfg)
     if shell_need:
-        print(f"shell: write {SHELL_SH}")
+        print(bold("shell:"), f"write {SHELL_SH}")
         if not bashrc_imports():
-            print(f"shell: {shell_hint()}")
+            print(bold("shell:"), shell_hint())
     todo = not p.empty() or svc or shell_need or (prune and p.extra)
     if not todo:
-        print("up to date")
+        print(green("up to date"))
         return
     if dry:
         if prune and p.extra:
@@ -1181,7 +1217,7 @@ def cmd_apply(args):
     run_plan(p, cfg)
     shell_apply(cfg)
     if (cfg.aliases or cfg.bashrc) and not bashrc_imports():
-        print(f"shell: {shell_hint()}")
+        print(bold("shell:"), shell_hint())
     if prune and p.extra:
         run_priv(["pacman", "-Rns", "--noconfirm", "--"] + p.extra)
     save_state()
@@ -1753,9 +1789,14 @@ def cmd_list(args):
     if limit:
         rows = rows[:limit]
     w = max([len(r["name"]) for r in rows] + [4])
-    print(f"{'NAME':<{w}}  {'INSTALLED':<20} {'GROUP':<8} SRC")
+    print(bold(f"{'NAME':<{w}}  {'INSTALLED':<20} {'GROUP':<8} SRC"))
     for r in rows:
-        print(f"{r['name']:<{w}}  {r['installed']:<20} {r['group']:<8} {r['src']}")
+        name = f"{r['name']:<{w}}"
+        inst_txt = f"{r['installed']:<20}"
+        if r["installed"] == "missing":
+            inst_txt = red(inst_txt)
+        grp = f"{r['group']:<8}"
+        print(f"{cyan(name)}  {inst_txt} {grp} {dim(r['src'])}")
 
 
 def cmd_why(args):
@@ -1786,18 +1827,79 @@ def cmd_why(args):
             print("  not installed")
 
 
+def aur_search(terms):
+    q = urllib.parse.quote("+".join(terms), safe="")
+    data = aur_rpc(f"https://aur.archlinux.org/rpc/v5/search/{q}?by=name-desc")
+    return (data or {}).get("results", [])
+
+
+def human_age(ts):
+    import time
+
+    if not ts:
+        return ""
+    d = max(0, int(time.time()) - int(ts))
+    if d < 3600:
+        return f"{d // 60}m"
+    if d < 86400:
+        return f"{d // 3600}h"
+    if d < 86400 * 30:
+        return f"{d // 86400}d"
+    if d < 86400 * 365:
+        return f"{d // 86400 // 30}mo"
+    return f"{d // 86400 // 365}y"
+
+
+def pad(text, width):
+    """Left-justify by visible width (ignores ANSI codes)."""
+    visible = len(re.sub(r"\x1b\[[0-9;]*m", "", text))
+    return text + " " * max(0, width - visible)
+
+
+def vlen(text):
+    return len(re.sub(r"\x1b\[[0-9;]*m", "", text))
+
+
+def term_width(default=100):
+    try:
+        return shutil.get_terminal_size((default, 24)).columns
+    except OSError:
+        return default
+
+
+def print_aur(results):
+    """pacman -Ss style: repo/name version [+votes pop] [age] [installed] / description."""
+    inst = installed()
+    for r in sorted(results, key=lambda x: x.get("Name", "")):
+        name = r.get("Name", "")
+        ver = r.get("Version", "")
+        head = [cyan("aur/" + name), bold(ver)]
+        votes, pop = r.get("NumVotes"), r.get("Popularity")
+        if votes is not None and pop is not None:
+            head.append(green(f"(+{votes} {pop:.2f})"))
+        elif votes is not None:
+            head.append(green(f"(+{votes})"))
+        age = human_age(r.get("LastModified"))
+        if age:
+            head.append(dim(f"[{age}]"))
+        if name in inst:
+            head.append(yellow("[installed]"))
+        print(" ".join(head))
+        desc = (r.get("Description") or "").strip()
+        if desc:
+            print(f"    {desc}")
+
+
 def cmd_search(args):
-    aur = install = False
+    mode = "both"  # both = repos + AUR
     terms = []
     for a in args:
         if a == "--aur":
-            aur = True
+            mode = "aur"
         elif a == "--repo":
-            aur = False
-        elif a == "--install":
-            install = True
+            mode = "repo"
         elif a in ("-h", "--help"):
-            print("pakt search [--aur|--repo] [--install] <term>...")
+            print("pakt search [--aur|--repo] <term>...")
             return
         elif a.startswith("-"):
             die(f"unknown option for search: {a}")
@@ -1805,20 +1907,21 @@ def cmd_search(args):
             terms.append(a)
     if not terms:
         die("usage: pakt search [--aur|--repo] <term>...")
-    if not aur:
+    hits = False
+    if mode in ("both", "repo"):
         p = subprocess.run(["pacman", "-Ss", "--"] + terms, text=True, capture_output=True)
-        sys.stdout.write(p.stdout)
-        if p.returncode != 0:
-            print("no matches in repos")
-        return
-    q = urllib.parse.quote("+".join(terms), safe="")
-    data = aur_rpc(f"https://aur.archlinux.org/rpc/v5/search/{q}?by=name-desc")
-    results = (data or {}).get("results", [])
-    if not results:
-        print("no matches in AUR")
-        return
-    for r in sorted(results, key=lambda x: x.get("Name", "")):
-        print(f"aur/{r.get('Name','')} {r.get('Version','')}")
+        if p.stdout.strip():
+            print(bold(":: repos"))
+            sys.stdout.write(p.stdout)
+            hits = True
+    if mode in ("both", "aur"):
+        results = aur_search(terms)
+        if results:
+            print(bold(":: AUR"))
+            print_aur(results)
+            hits = True
+    if not hits:
+        print("no matches")
 
 
 def cmd_doctor(args):
@@ -1827,7 +1930,7 @@ def cmd_doctor(args):
     bad = 0
     print(f"config: {CONF}")
     if not CONF.exists():
-        print("  fail: missing (run 'pakt init')")
+        print("  " + red("fail") + ": missing (run 'pakt init')")
         bad += 1
     else:
         cfg, errors, warnings = parse_config(CONF.read_text())
@@ -1836,21 +1939,21 @@ def cmd_doctor(args):
                 print(f"  line {line}: {msg}" if line else f"  {msg}")
             bad += 1
         else:
-            print(f"  ok: {len(cfg.groups)} groups, {len(cfg.uses)} active")
+            print(f"  {green('ok')}: {len(cfg.groups)} groups, {len(cfg.uses)} active")
             for line, msg in warnings:
-                print(f"  warn: line {line}: {msg}" if line else f"  warn: {msg}")
+                print(f"  {yellow('warn')}: line {line}: {msg}" if line else f"  {yellow('warn')}: {msg}")
     print("tools:")
     for t in ("pacman", "git", "curl", "makepkg", "systemctl"):
         if shutil.which(t):
-            print(f"  ok: {t}")
+            print(f"  {green('ok')}: {t}")
         else:
-            print(f"  missing: {t}")
+            print(f"  {red('missing')}: {t}")
             if t in ("pacman", "git"):
                 bad += 1
     if bad:
-        print(f"result: {bad} problem(s)")
+        print(f"result: {red(str(bad) + ' problem(s)')}")
         sys.exit(1)
-    print("result: ok")
+    print(f"result: {green('ok')}")
 
 
 def cmd_clean(args):
@@ -2049,7 +2152,7 @@ usage: pakt [--root DIR] <command> [options]
   list [--all] [--sort name|size|installed|group] [--limit N] [--filter Q]
                                       declared packages, version, group, source
   use <group>...                      set the active groups in the 'use' line
-  search [--aur|--repo] <term>...     search official repos and AUR
+  search [--aur|--repo] <term>...     search repos and AUR
   pin [--apply] [-y|--yes] <pkg>=<pkgver>-<pkgrel>...
   unpin <pkg>...                      drop version pins (back to latest)
   rollback [-y|--yes]                 undo last apply/install
