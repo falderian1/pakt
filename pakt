@@ -17,7 +17,9 @@ Config: ~/.pakt/pakt.conf (brace DSL, no quotes):
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import urllib.parse
@@ -96,28 +98,55 @@ def priv_prefix():
     return ["sudo"]
 
 
-def run(cmd, check=True, quiet=False, capture=False):
-    if capture:
-        p = subprocess.run(cmd, text=True, capture_output=True)
+def c_env(extra=None):
+    """Env for external tools: C locale so their output is stable to parse."""
+    e = dict(os.environ)
+    e["LC_ALL"] = "C"
+    e["LANG"] = "C"
+    if extra:
+        e.update(extra)
+    return e
+
+
+def capture(cmd, cwd=None):
+    """Run a command, capture stdout/stderr, never raise on non-zero exit."""
+    return subprocess.run(
+        cmd,
+        text=True,
+        capture_output=True,
+        env=c_env(),
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def run(cmd, check=True, quiet=False, capture_output=False, cwd=None):
+    if capture_output:
+        p = subprocess.run(cmd, text=True, capture_output=True, env=c_env(), cwd=cwd)
         if check and p.returncode != 0:
             raise RuntimeError(f"{' '.join(cmd)} failed: {p.stderr.strip()}")
         return p.stdout
     if quiet:
-        p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=c_env(),
+            cwd=cwd,
+        )
         if check and p.returncode != 0:
             raise RuntimeError(f"{' '.join(cmd)} failed: {p.stderr.strip()}")
         return ""
-    p = subprocess.run(cmd)
+    p = subprocess.run(cmd, env=c_env(), cwd=cwd)
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)} failed (exit {p.returncode})")
     return ""
 
 
 def out(cmd, env=None):
-    e = dict(os.environ)
-    if env:
-        e.update(env)
-    p = subprocess.run(cmd, text=True, capture_output=True, env=e)
+    e = c_env(env)
+    p = subprocess.run(cmd, text=True, capture_output=True, env=e, stdin=subprocess.DEVNULL)
     return p.stdout
 
 
@@ -453,10 +482,11 @@ def parse_config(src):
             open_line = i
             rest = toks[k + 2 :]
             if "}" in rest:
-                for t in rest:
-                    if t == "}":
-                        break
+                close_idx = rest.index("}")
+                for t in rest[:close_idx]:
                     add_pkg(t, i, name)
+                if close_idx != len(rest) - 1:
+                    errors.append((i, "trailing tokens after '}'"))
             else:
                 st = "group"
                 cur_group = name
@@ -519,11 +549,15 @@ def load_config():
         text = CONF.read_text()
     except OSError as e:
         die(f"cannot read {CONF}: {e}")
-    cfg, errors, _ = parse_config(text)
+    cfg, errors, warnings = parse_config(text)
     if errors:
         for line, msg in errors:
             print(f"line {line}: {msg}" if line else msg, file=sys.stderr)
         die(f"invalid config: {CONF}")
+    for line, msg in cfg.warnings:
+        if msg.startswith("group '") and msg.endswith("' is empty"):
+            continue
+        print(f"pakt: warning: line {line}: {msg}" if line else f"pakt: warning: {msg}", file=sys.stderr)
     return cfg
 
 
@@ -717,6 +751,7 @@ def edit_pin(src, name, version):
 
 
 def write_conf(text):
+    CONF.parent.mkdir(parents=True, exist_ok=True)
     tmp = CONF.with_name(CONF.name + f".tmp.{os.getpid()}")
     tmp.write_text(text)
     tmp.replace(CONF)
@@ -805,6 +840,56 @@ def installed():
     return res
 
 
+def parse_size(text):
+    """Bytes from pacman's human size like '105.91 MiB'."""
+    m = re.match(r"([0-9.]+)\s*([KMGTP]?i?B)", text.strip())
+    if not m:
+        return 0
+    mult = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
+    return int(float(m.group(1)) * mult.get(m.group(2), 1))
+
+
+def human_size(n):
+    if not n:
+        return "-"
+    val = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024 or unit == "TiB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024
+    return "-"
+
+
+def installed_info():
+    """Parsed `pacman -Qi`: name -> {version, size, reason, depends, required_by}."""
+    info = {}
+    cur = None
+    for line in out(["pacman", "-Qi"]).splitlines():
+        if not line.strip():
+            cur = None
+            continue
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if key == "Name":
+            cur = {"name": val}
+            info[val] = cur
+        elif cur is not None:
+            if key == "Version":
+                cur["version"] = val
+            elif key == "Installed Size":
+                cur["size"] = parse_size(val)
+            elif key == "Install Reason":
+                cur["reason"] = val
+            elif key == "Depends On":
+                cur["depends"] = val
+            elif key == "Required By":
+                cur["required_by"] = val
+    return info
+
+
 def explicit():
     return {l.strip() for l in out(["pacman", "-Qqe"]).splitlines() if l.strip()}
 
@@ -814,7 +899,7 @@ def repo_names():
 
 
 def orphans():
-    p = subprocess.run(["pacman", "-Qdtq"], text=True, capture_output=True)
+    p = capture(["pacman", "-Qdtq"])
     return [l.strip() for l in p.stdout.splitlines() if l.strip()]
 
 
@@ -829,6 +914,140 @@ def quick_local_name(path):
     except OSError:
         pass
     return p.name
+
+
+LITERAL_VER = re.compile(r"^[0-9A-Za-z._+~:-]+$")
+
+
+def local_version(path):
+    """Literal pkgver-pkgrel from a PKGBUILD, or None when not statically known."""
+    p = Path(os.path.expanduser(path))
+    try:
+        text = (p / "PKGBUILD").read_text()
+    except OSError:
+        return None
+    mv = re.search(r"^\s*pkgver=([^\s#]+)", text, re.M)
+    if not mv:
+        return None
+    ver = mv.group(1).strip("'\"")
+    if not LITERAL_VER.match(ver):
+        return None
+    mr = re.search(r"^\s*pkgrel=([^\s#]+)", text, re.M)
+    rel = mr.group(1).strip("'\"") if mr else "1"
+    if not LITERAL_VER.match(rel):
+        return None
+    return f"{ver}-{rel}"
+
+
+def looks_like_git_url(s):
+    """https:// or ssh (ssh://, git@host:path) git URLs only; plain http/git:// rejected."""
+    if s.startswith(("https://", "ssh://", "git@")):
+        return True
+    return s.endswith(".git") and "@" in s
+
+
+def remote_name_for_url(url):
+    """Directory name for a cloned package repo, derived from the URL."""
+    u = url.rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    part = re.split(r"[/:]", u)[-1] or "pkg"
+    name = re.sub(r"[^A-Za-z0-9@._+-]", "-", part).lstrip(".-") or "pkg"
+    return name
+
+
+def is_remote_path(path):
+    """True when `path` is inside <root>/remote (a pakt-managed clone)."""
+    try:
+        p = Path(os.path.expanduser(path)).resolve()
+        base = (ROOT / "remote").resolve()
+    except OSError:
+        return False
+    return p == base or base in p.parents
+
+
+def fetch_remote(url):
+    """Clone or update a PKGBUILD git repo under <root>/remote/<name>; returns its token.
+
+    Fallbacks: existing checkout is used when the pull fails; an existing plain
+    directory with a PKGBUILD is used as-is; a failed fresh clone is cleaned up.
+    """
+    name = remote_name_for_url(url)
+    base = ROOT / "remote"
+    d = base / name
+    if (d / ".git").exists():
+        r = capture(["git", "-C", str(d), "pull", "--ff-only", "--quiet"])
+        if r.returncode != 0:
+            r = capture(["git", "-C", str(d), "fetch", "--depth", "1", "--quiet", "origin"])
+            if r.returncode == 0:
+                r = capture(["git", "-C", str(d), "reset", "--hard", "--quiet", "FETCH_HEAD"])
+        if r.returncode != 0:
+            warn(f"cannot update {name} from {url} — using existing checkout")
+            if not (d / "PKGBUILD").is_file():
+                die(f"no PKGBUILD in {d} (update failed: {(r.stderr or r.stdout).strip()})")
+            return "local:" + str(d.resolve())
+        print(f"remote: updated {name} ({d})")
+    elif d.exists():
+        if (d / "PKGBUILD").is_file():
+            warn(f"{d} is not a git checkout — using it as a local package")
+            return "local:" + str(d.resolve())
+        die(f"{d} exists, is not a git checkout and has no PKGBUILD")
+    else:
+        base.mkdir(parents=True, exist_ok=True)
+        try:
+            run(["git", "clone", "--depth", "1", "--quiet", url, str(d)])
+        except RuntimeError as e:
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+            die(str(e))
+        print(f"remote: cloned {name} → {d}")
+    if not (d / "PKGBUILD").is_file():
+        die(f"no PKGBUILD in {url} (cloned to {d})")
+    return "local:" + str(d.resolve())
+
+
+def refresh_remote(tokens):
+    """Update pakt-managed remote PKGBUILD clones (`local:` under <root>/remote)."""
+    for tok in tokens:
+        lp = local_path(tok)
+        if lp is None or not is_remote_path(lp):
+            continue
+        d = Path(os.path.expanduser(lp))
+        if not (d / ".git").exists():
+            continue
+        before = capture(["git", "-C", str(d), "rev-parse", "HEAD"]).stdout.strip()
+        r = capture(["git", "-C", str(d), "pull", "--ff-only", "--quiet"])
+        if r.returncode != 0:
+            r = capture(["git", "-C", str(d), "fetch", "--depth", "1", "--quiet", "origin"])
+            if r.returncode == 0:
+                r = capture(["git", "-C", str(d), "reset", "--hard", "--quiet", "FETCH_HEAD"])
+        if r.returncode != 0:
+            warn(f"cannot update remote package {d.name}: {(r.stderr or r.stdout).strip()}")
+            continue
+        after = capture(["git", "-C", str(d), "rev-parse", "HEAD"]).stdout.strip()
+        if before and after and before != after:
+            print(f"refresh   {d.name}")
+
+
+def vercmp(a, b):
+    """Compare two pacman versions: -1 if a<b, 0 if equal, 1 if a>b."""
+    a, b = str(a), str(b)
+    if a == b:
+        return 0
+    exe = shutil.which("vercmp")
+    if exe:
+        r = capture([exe, a, b])
+        if r.returncode == 0 and r.stdout.strip() in ("-1", "0", "1"):
+            return int(r.stdout.strip())
+
+    def parts(v):
+        out_parts = []
+        for tok in re.findall(r"[0-9]+|[^0-9]+", v):
+            out_parts.append((0, int(tok), "") if tok.isdigit() else (1, 0, tok))
+        return out_parts
+
+    pa, pb = parts(a), parts(b)
+    return (pa > pb) - (pa < pb)
 
 
 def tok_base(tok):
@@ -868,15 +1087,19 @@ class Plan:
         return not (self.repo or self.aur or self.local or self.pinned or self.pinned_nosrc)
 
 
-def make_plan(cfg, rebuild_local=False):
+def make_plan(cfg, rebuild_local=False, refresh=False):
+    tokens = cfg.active()
+    if refresh:
+        refresh_remote(tokens)
     inst = installed()
     repos = None
     p = Plan()
-    for tok in cfg.active():
+    for tok in tokens:
         base = tok_base(tok)
         p.declared.add(base)
         if local_path(tok) is not None:
-            if base not in inst or rebuild_local:
+            lv = local_version(local_path(tok))
+            if base not in inst or rebuild_local or (lv is not None and inst.get(base) != lv):
                 p.local.append(tok)
             continue
         ver = tok_ver(tok)
@@ -903,9 +1126,60 @@ def make_plan(cfg, rebuild_local=False):
     return p
 
 
-def print_plan(p):
+def repo_plan_info(names):
+    """Resolved repo/version/sizes from `pacman -Si` for planned repo packages."""
+    info = {}
+    if not names:
+        return info
+    p = capture(["pacman", "-Si", "--"] + list(names))
+    cur = None
+    for line in p.stdout.splitlines():
+        if not line.strip():
+            cur = None
+            continue
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip(), v.strip()
+        if k == "Repository":
+            cur = {"repo": v}
+        elif k == "Name":
+            if cur is None:
+                cur = {}
+            cur["name"] = v
+            info[v] = cur
+        elif cur is not None:
+            if k == "Version":
+                cur["version"] = v
+            elif k == "Download Size":
+                cur["download"] = parse_size(v)
+            elif k == "Installed Size":
+                cur["installed"] = parse_size(v)
+    return info
+
+
+def print_plan(p, repo_info=None):
     if p.repo:
-        print(bold("install (repo):"), " ".join(p.repo))
+        if repo_info is None:
+            repo_info = repo_plan_info(p.repo)
+        print(bold("install (repo):"))
+        for n in p.repo:
+            it = repo_info.get(n)
+            if it:
+                label = f"{it.get('repo', '?')}/{n}"
+                line = f"  {cyan(label)} {bold(it.get('version', '?'))}"
+                sizes = []
+                dl = it.get("download")
+                ins = it.get("installed")
+                if dl:
+                    sizes.append(f"download {human_size(dl)}")
+                if ins:
+                    sizes.append(f"installed {human_size(ins)}")
+                if sizes:
+                    line += dim("  (" + ", ".join(sizes) + ")")
+                print(line)
+            else:
+                print(f"  {n}")
     if p.aur:
         print(bold("install (AUR): "), " ".join(p.aur))
     if p.local:
@@ -918,6 +1192,20 @@ def print_plan(p):
             print(f"  {n}={v}")
     if p.pinned_nosrc:
         print(yellow("pinned, no cached archive (download manually):"), " ".join(f"{n}={v}" for n, v in p.pinned_nosrc))
+
+
+def pinned_error(p):
+    """Return an error message when pinned versions have no local archive."""
+    if not p.pinned_nosrc:
+        return None
+    items = ", ".join(f"{n}={v}" for n, v in p.pinned_nosrc)
+    return (
+        f"missing archive(s) for pinned package(s): {items}\n"
+        f"hint: copy the matching .pkg.tar.* into {STORE} and retry"
+    )
+
+
+def print_extra(p):
     if p.extra:
         print(yellow("extra (explicit, not declared):"), " ".join(p.extra))
 
@@ -997,17 +1285,26 @@ def is_pkg_file(p: Path):
 
 def store_artifact(archive: Path):
     name = None
-    p = subprocess.run(["pacman", "-Qp", "--print-format", "%n", "--", str(archive)], text=True, capture_output=True)
+    p = capture(["pacman", "-Qp", "--print-format", "%n", "--", str(archive)])
     if p.returncode == 0 and p.stdout.strip():
         name = p.stdout.strip()
     else:
         name = re.sub(r"-[^-]+-[^-]+-[^-]+\.pkg\.tar\..*$", "", archive.name)
     STORE.mkdir(parents=True, exist_ok=True)
     dest = STORE / archive.name
-    shutil.copyfile(archive, dest)
+    if archive.resolve() != dest.resolve():
+        shutil.copyfile(archive, dest)
+    keep_versions = {installed().get(name)}
+    for state_file in (STATE, STATE_PREV):
+        entry = load_state_file(state_file).get(name)
+        if entry:
+            keep_versions.add(entry[0])
     for old in STORE.glob(f"{name}-*.pkg.tar.*"):
-        if old.name != archive.name:
-            old.unlink()
+        if old.name == archive.name:
+            continue
+        if any(old.name.startswith(f"{name}-{v}-") for v in keep_versions if v):
+            continue
+        old.unlink()
 
 
 def install_archive(path: Path):
@@ -1034,39 +1331,47 @@ def srcinfo_deps(srcinfo: Path):
     return deps
 
 
-def install_aur(name):
-    if name in installed():
+def install_aur(name, force=False, _visiting=None):
+    if not force and name in installed():
         return
-    BUILD.mkdir(parents=True, exist_ok=True)
-    d = BUILD / name
-    if d.exists():
-        shutil.rmtree(d)
-    run(["git", "clone", "--depth", "1", "--quiet", f"https://aur.archlinux.org/{name}.git", str(d)])
-    missing = []
-    for dep in srcinfo_deps(d / ".SRCINFO"):
-        base = dep_base(dep)
-        if not base or ".so" in base:
-            continue
-        if out(["pacman", "-T", "--", base]).strip():
-            if base in repo_names():
-                missing.append(base)
-            else:
-                install_aur(base)
-    if missing:
-        run_priv(["pacman", "-S", "--needed", "--noconfirm", "--"] + missing)
-    subprocess.run(["makepkg", "-f", "--noconfirm"], cwd=d, check=True)
-    files = [f for f in d.glob("*.pkg.tar.*") if is_pkg_file(f)]
-    if not files:
-        raise RuntimeError(f"no package built for '{name}'")
-    for f in files:
-        install_archive(f)
+    visiting = set() if _visiting is None else _visiting
+    if name in visiting:
+        raise RuntimeError(f"AUR dependency cycle involving '{name}'")
+    visiting.add(name)
+    try:
+        BUILD.mkdir(parents=True, exist_ok=True)
+        d = BUILD / name
+        if d.exists():
+            shutil.rmtree(d)
+        run(["git", "clone", "--depth", "1", "--quiet", f"https://aur.archlinux.org/{name}.git", str(d)])
+        missing = []
+        for dep in srcinfo_deps(d / ".SRCINFO"):
+            base = dep_base(dep)
+            if not base or ".so" in base:
+                continue
+            if out(["pacman", "-T", "--", base]).strip():
+                if base in repo_names():
+                    if base not in missing:
+                        missing.append(base)
+                else:
+                    install_aur(base, _visiting=visiting)
+        if missing:
+            run_priv(["pacman", "-S", "--needed", "--noconfirm", "--"] + missing)
+        run(["makepkg", "-f", "--noconfirm"], cwd=d)
+        files = [f for f in d.glob("*.pkg.tar.*") if is_pkg_file(f)]
+        if not files:
+            raise RuntimeError(f"no package built for '{name}'")
+        for f in files:
+            install_archive(f)
+    finally:
+        visiting.discard(name)
 
 
 def install_local(tok):
     path = Path(os.path.expanduser(local_path(tok)))
     if not (path / "PKGBUILD").exists():
         raise RuntimeError(f"no PKGBUILD in {path}")
-    subprocess.run(["makepkg", "-f", "--noconfirm"], cwd=path, check=True)
+    run(["makepkg", "-f", "--noconfirm"], cwd=path)
     files = [f for f in path.glob("*.pkg.tar.*") if is_pkg_file(f)]
     if not files:
         raise RuntimeError(f"no package built in {path}")
@@ -1100,16 +1405,19 @@ def aur_rpc(url):
 
 
 def aur_versions(names):
+    """name -> latest AUR version; None when the RPC lookup failed."""
     res = {}
+    failed = False
     for i in range(0, len(names), 50):
         chunk = names[i : i + 50]
         q = "&".join("arg[]=" + urllib.parse.quote(n) for n in chunk)
         data = aur_rpc(f"https://aur.archlinux.org/rpc/v5/info?{q}")
-        if not data:
+        if data is None:
+            failed = True
             continue
         for r in data.get("results", []):
             res[r.get("Name", "")] = r.get("Version", "")
-    return res
+    return None if failed else res
 
 
 # ---------------------------------------------------------------------------
@@ -1164,6 +1472,7 @@ def cmd_status(args):
     cfg = load_config()
     p = make_plan(cfg)
     print_plan(p)
+    print_extra(p)
     svc = services_pending(cfg)
     for act, unit in svc:
         print(bold("service:"), f"systemctl --user {act} {unit}")
@@ -1192,8 +1501,10 @@ def cmd_apply(args):
         else:
             die(f"unknown option for apply: {a}")
     cfg = load_config()
-    p = make_plan(cfg, rebuild_local)
+    p = make_plan(cfg, rebuild_local, refresh=not dry)
     print_plan(p)
+    if prune and p.extra:
+        print(bold("remove (prune):"), " ".join(p.extra))
     svc = services_pending(cfg)
     for act, unit in svc:
         print(bold("service:"), f"systemctl --user {act} {unit}")
@@ -1202,14 +1513,19 @@ def cmd_apply(args):
         print(bold("shell:"), f"write {SHELL_SH}")
         if not bashrc_imports():
             print(bold("shell:"), shell_hint())
+    err = pinned_error(p)
     todo = not p.empty() or svc or shell_need or (prune and p.extra)
     if not todo:
         print(green("up to date"))
         return
     if dry:
+        if err:
+            print(red("error:"), err)
         if prune and p.extra:
             print("prune: pacman -Rns", " ".join(p.extra))
         return
+    if err:
+        die(err)
     if not confirm("Apply?", yes):
         print("aborted.")
         return
@@ -1303,14 +1619,22 @@ def format_config(src, width=88):
                         done = True
                         break
                     items.append(t)
+            hcomment = comment_of(raw)
             one = "use { " + " ".join(items) + " }"
             if len(one) <= width:
-                push(one)
+                if hcomment and len(one) + 2 + len(hcomment) <= width:
+                    push(one + "  " + hcomment)
+                else:
+                    push(one)
+                    if hcomment:
+                        push(hcomment)
             else:
                 push("use {")
                 for it in items:
                     push("  " + it)
                 push("}")
+                if hcomment:
+                    push(hcomment)
             for c in inner_comments:
                 push(c)
 
@@ -1384,12 +1708,12 @@ def format_config(src, width=88):
                 if t.startswith("#"):
                     push("  " + t)
                     continue
+                if kw == "aliases":
+                    # alias values may contain '#'; parser keeps the raw line
+                    push("  " + re.sub(r"\s*=\s*", "=", t, count=1))
+                    continue
                 c = comment_of(nxt)
-                body = strip_comment(nxt).strip()
-                if kw == "services":
-                    body = " ".join(body.split())
-                else:
-                    body = re.sub(r"\s*=\s*", "=", body, count=1)
+                body = " ".join(strip_comment(nxt).split())
                 push("  " + body + (f"  {c}" if c else ""))
             push("}")
 
@@ -1462,9 +1786,270 @@ def cmd_use(args):
     print("use { " + " ".join(args) + " }")
 
 
+def aur_missing(names):
+    """Names not found in the AUR; None when the RPC lookup fails."""
+    missing = []
+    for i in range(0, len(names), 50):
+        chunk = names[i : i + 50]
+        q = "&".join("arg[]=" + urllib.parse.quote(n) for n in chunk)
+        data = aur_rpc(f"https://aur.archlinux.org/rpc/v5/info?{q}")
+        if data is None:
+            return None
+        found = {r.get("Name", "") for r in data.get("results", [])}
+        missing.extend(n for n in chunk if n not in found)
+    return missing
+
+
+def install_candidates(name, forced_aur=False):
+    """Repo + AUR packages whose name contains `name` (for fuzzy install)."""
+    term = name.lower()
+    inst = installed()
+    cands = []
+    seen = set()
+    if not forced_aur:
+        p = capture(["pacman", "-Ss", "--", name])
+        for it in parse_repo_search(p.stdout):
+            if term not in it["name"].lower():
+                continue
+            key = ("repo", it["name"])
+            if key in seen:
+                continue
+            seen.add(key)
+            cands.append(
+                {
+                    "source": "repo",
+                    "label": f"{it['repo']}/{it['name']}",
+                    "name": it["name"],
+                    "ver": it["ver"],
+                    "meta": "",
+                    "desc": it["desc"],
+                    "installed": it["installed"] or it["name"] in inst,
+                }
+            )
+    results = aur_search([name]) or []
+    for r in results:
+        n = r.get("Name", "")
+        if term not in n.lower():
+            continue
+        key = ("aur", n)
+        if key in seen:
+            continue
+        seen.add(key)
+        votes, pop = r.get("NumVotes"), r.get("Popularity")
+        meta = ""
+        if votes is not None and pop is not None:
+            meta = f"+{votes} {pop:.2f}"
+        cands.append(
+            {
+                "source": "aur",
+                "label": "aur/" + n,
+                "name": n,
+                "ver": r.get("Version", ""),
+                "meta": meta,
+                "desc": (r.get("Description") or "").strip(),
+                "installed": n in inst,
+            }
+        )
+    cands.sort(
+        key=lambda c: (
+            0 if c["name"].lower().startswith(term) else 1,
+            0 if c["source"] == "repo" else 1,
+            c["name"],
+        )
+    )
+    return cands
+
+
+def format_candidate(idx, c):
+    head = f"  [{idx}] {c['label']} {c['ver']}"
+    if c["meta"]:
+        head += f" ({c['meta']})"
+    if c["installed"]:
+        head += " [installed]"
+    width = max(40, term_width() - 6)
+    desc = c["desc"]
+    if desc and len(head) + 3 + len(desc) > width:
+        room = max(10, width - len(head) - 4)
+        desc = desc[: room - 1].rstrip() + "…"
+    if desc:
+        head += f" — {desc}"
+    return head
+
+
+def pick_candidate(cands, answer):
+    """1-based selection from cands; None when the answer is empty/invalid."""
+    a = (answer or "").strip()
+    if not a:
+        return None
+    if a.isdigit():
+        i = int(a)
+        if 1 <= i <= len(cands):
+            return cands[i - 1]
+    # allow picking by exact name too
+    for c in cands:
+        if c["name"] == a:
+            return c
+    return None
+
+
+def choose_install_candidate(name):
+    """Interactive picker for a non-exact package name; returns chosen name or None."""
+    cands = install_candidates(name)
+    if not cands:
+        return None
+    limit = 20
+    shown = cands[:limit]
+    for i, c in enumerate(shown, 1):
+        print(format_candidate(i, c))
+    if len(cands) > limit:
+        print(f"  … and {len(cands) - limit} more (use 'pakt search {name}')")
+    if not sys.stdin.isatty():
+        print("hint: pick one with 'pakt add <name>'", file=sys.stderr)
+        return None
+    try:
+        answer = input(f"select package for '{name}' [1-{len(shown)}, empty = cancel]: ")
+    except EOFError:
+        return None
+    chosen = pick_candidate(shown, answer)
+    if chosen is None:
+        return None
+    return chosen["name"]
+
+
+def resolve_install_tokens(tokens):
+    """Exact names pass through; unknown names fall back to an interactive chooser.
+
+    Dies when nothing matches (or when non-interactive and nothing is exact).
+    """
+    inst = installed()
+    repos = None
+    check_aur = []
+    missing_index = {}
+    for idx, tok in enumerate(tokens):
+        if local_path(tok) is not None:
+            continue
+        forced, name, _ver = spec(tok)
+        if name in inst:
+            continue
+        if not forced:
+            if repos is None:
+                repos = repo_names()
+            if name in repos:
+                continue
+        if name not in check_aur:
+            check_aur.append(name)
+            missing_index[name] = idx
+    if not check_aur:
+        return tokens
+    missing = aur_missing(check_aur)
+    if missing is None:
+        warn("cannot reach AUR to verify: " + " ".join(check_aur))
+        return tokens
+    if not missing:
+        return tokens
+    out_tokens = list(tokens)
+    unresolved = []
+    for name in missing:
+        idx = missing_index[name]
+        tok = tokens[idx]
+        forced, _name, ver = spec(tok)
+        chosen = choose_install_candidate(name)
+        if chosen is None:
+            unresolved.append(name)
+            continue
+        new_tok = ("aur:" if forced else "") + chosen + (f"={ver}" if ver else "")
+        out_tokens[idx] = new_tok
+        print(f"selected: {chosen} (from '{name}')")
+    if unresolved:
+        die("package(s) not found in official repos or AUR: " + " ".join(unresolved))
+    return out_tokens
+
+
+def plan_selected_tokens(tokens, rebuild_local=False, refresh=False):
+    """Plan only the requested tokens, independent of the active groups."""
+    if refresh:
+        refresh_remote(tokens)
+    inst = installed()
+    repos = None
+    p = Plan()
+    for tok in tokens:
+        base = tok_base(tok)
+        p.declared.add(base)
+        if local_path(tok) is not None:
+            lv = local_version(local_path(tok))
+            if base not in inst or rebuild_local or (lv is not None and inst.get(base) != lv):
+                p.local.append(tok)
+            continue
+        ver = tok_ver(tok)
+        if ver is not None:
+            if inst.get(base) != ver:
+                arch = find_archive(base, ver)
+                if arch:
+                    p.pinned.append((base, ver, arch))
+                else:
+                    p.pinned_nosrc.append((base, ver))
+            continue
+        if base in inst:
+            continue
+        if tok.startswith("aur:"):
+            p.aur.append(base)
+        else:
+            if repos is None:
+                repos = repo_names()
+            if base in repos:
+                p.repo.append(base)
+            else:
+                p.aur.append(base)
+    return p
+
+
+def persist_install_edits(src, group, to_add):
+    """Write queued install edits: add new tokens, then activate the group."""
+    if to_add:
+        new_src, _ = edit_add(src, group, to_add)
+        if new_src != src:
+            write_conf(new_src)
+            for t in to_add:
+                print(f"added to group '{group}': {t}")
+    if not to_add:
+        return
+    cfg = load_config()
+    uses = [u for u, _ in cfg.uses]
+    if group not in uses:
+        write_conf(edit_use(CONF.read_text(), uses + [group]))
+        print(f"activated group '{group}'")
+
+
+def resolve_add_arg(raw):
+    """Resolve one `pakt add` argument in a fixed order with fallbacks.
+
+    1. `local:<dir>` token              → kept as-is (PKGBUILD must exist)
+    2. https/ssh git URL                → clone/update under <root>/remote/<name>
+    3. path-like or a dir with PKGBUILD → local:<abs>
+    4. anything else                    → package name (repo / AUR / picker)
+    """
+    if raw.startswith("local:"):
+        d = Path(os.path.expanduser(raw[6:]))
+        if not (d / "PKGBUILD").is_file():
+            die(f"no PKGBUILD in {raw[6:]}")
+        return "local:" + str(d.resolve())
+    if looks_like_git_url(raw):
+        return fetch_remote(raw)
+    is_dir = Path(os.path.expanduser(raw)).is_dir()
+    pathlike = raw in (".", "..") or raw.startswith(("./", "../", "/", "~/")) or "/" in raw
+    if is_dir and (Path(os.path.expanduser(raw)) / "PKGBUILD").is_file():
+        return "local:" + str(Path(os.path.expanduser(raw)).resolve())
+    if pathlike or is_dir:
+        die(f"no PKGBUILD in {raw}")
+    msg = validate_pkg(raw)
+    if msg:
+        die(f"invalid package '{raw}': {msg}")
+    return raw
+
+
 def cmd_install(args):
     group = "base"
-    yes = no_apply = False
+    yes = no_apply = rebuild_local = False
     names, paths = [], []
     i = 0
     while i < len(args):
@@ -1478,68 +2063,133 @@ def cmd_install(args):
             yes = True
         elif a == "--no-apply":
             no_apply = True
+        elif a == "--rebuild-local":
+            rebuild_local = True
         elif a == "--path":
             i += 1
             if i >= len(args):
                 die("--path needs a value")
             paths.append(args[i])
         elif a in ("-h", "--help"):
-            print("pakt install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>...")
+            print("pakt add [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] [--rebuild-local] <pkg|dir|git-url>...")
             return
         elif a.startswith("-"):
-            die(f"unknown option for install: {a}")
+            die(f"unknown option for add: {a}")
         else:
             names.append(a)
         i += 1
 
+    if not valid_name(group, True):
+        die(f"invalid group name '{group}'")
     cfg = load_config()
     if not names and not paths:
-        die("usage: pakt install [-g GROUP] [--no-apply] <pkg|dir>...")
+        die("usage: pakt add [-g GROUP] [--no-apply] [--rebuild-local] <pkg|dir>...")
 
     tokens = []
     for pth in paths:
         d = Path(os.path.expanduser(pth))
-        if not (d / "PKGBUILD").exists():
+        if not (d / "PKGBUILD").is_file():
             die(f"no PKGBUILD in {pth}")
         tokens.append("local:" + str(d.resolve()))
     for n in names:
-        d = Path(os.path.expanduser(n))
-        if d.is_dir() and (d / "PKGBUILD").exists():
-            tokens.append("local:" + str(d.resolve()))
-        else:
-            msg = validate_pkg(n)
-            if msg:
-                die(f"invalid package '{n}': {msg}")
-            tokens.append(n)
+        tokens.append(resolve_add_arg(n))
+
+    # Exact names pass; unknown ones are offered as a pick list (like yay -S).
+    # --no-apply stays an offline config-only edit and skips the existence check.
+    if not no_apply:
+        tokens = resolve_install_tokens(tokens)
+
+    # Skip tokens already declared (same spec) in any group; conflicting specs
+    # are refused instead of silently producing an unusable config.
+    existing = {}
+    for g in cfg.groups:
+        for tok in cfg.group(g):
+            existing.setdefault(token_key(tok), []).append((g, tok))
+    to_add = []
+    pending = {}
+    for t in tokens:
+        key = token_key(t)
+        if key in pending:
+            if spec(pending[key]) != spec(t):
+                die(f"conflicting specs for '{key}': '{pending[key]}' and '{t}'")
+            continue
+        hits = existing.get(key)
+        if hits:
+            g, old = hits[0]
+            if spec(old) != spec(t):
+                die(f"'{key}' already declared in group '{g}' as '{old}'")
+            if g in {u for u, _ in cfg.uses}:
+                print(f"already in group '{g}': {t}")
+            else:
+                print(f"already in group '{g}' (inactive — 'pakt use {g}' to manage it): {t}")
+            continue
+        to_add.append(t)
+        pending[key] = t
 
     src = CONF.read_text()
-    new_src, added = edit_add(src, group, tokens)
-    if new_src != src:
-        write_conf(new_src)
-    for t in tokens:
-        print(f"{'added to' if added else 'already in'} group '{group}': {t}")
     if no_apply:
+        persist_install_edits(src, group, to_add)
         return
-    cfg = load_config()
-    p = make_plan(cfg)
-    wanted = {tok_base(t) for t in tokens}
-    sel = Plan()
-    sel.repo = [x for x in p.repo if x in wanted]
-    sel.aur = [x for x in p.aur if x in wanted]
-    sel.local = [x for x in p.local if tok_base(x) in wanted]
-    sel.pinned = [x for x in p.pinned if x[0] in wanted]
-    sel.pinned_nosrc = [x for x in p.pinned_nosrc if x[0] in wanted]
+    sel = plan_selected_tokens(tokens, rebuild_local, refresh=True)
     if sel.empty() and not sel.pinned_nosrc:
-        print("nothing to install (already installed)")
+        persist_install_edits(src, group, to_add)
+        installed_now = installed()
+        for tok in tokens:
+            if local_path(tok) is not None:
+                continue
+            name = tok_base(tok)
+            ver = installed_now.get(name)
+            if ver:
+                print(f"already installed: {name} {ver}")
+        print("nothing to install")
         return
     print_plan(sel)
+    err = pinned_error(sel)
+    if err:
+        die(err)
     if not confirm("Install?", yes):
         print("aborted.")
         return
-    snapshot_state()
-    run_plan(sel, cfg)
-    save_state()
+    # Two-phase: config is only touched after the user agreed to install.
+    persist_install_edits(src, group, to_add)
+    try:
+        snapshot_state()
+        run_plan(sel, cfg)
+        save_state()
+    except Exception:
+        if CONF.read_text() != src:
+            write_conf(src)
+            warn("install failed — config restored")
+        raise
     print("done")
+
+
+def cmd_groups(args):
+    if args:
+        die("usage: pakt groups")
+    cfg = load_config()
+    if not cfg.groups:
+        print("no groups defined")
+        return
+    active = {u for u, _ in cfg.uses}
+    for g, pkgs in cfg.groups.items():
+        if g in active:
+            print(f"{green('*')} {bold(g)} ({len(pkgs)})")
+        else:
+            print(f"{dim(' ')} {g} ({len(pkgs)})")
+
+
+def normalize_uninstall_target(arg):
+    """Real package name from `pakt remove` args (name, aur:x, x=ver, dir, URL or local:)."""
+    if looks_like_git_url(arg):
+        d = ROOT / "remote" / remote_name_for_url(arg)
+        return quick_local_name(str(d))
+    if arg.startswith("local:"):
+        return quick_local_name(arg[6:])
+    p = Path(os.path.expanduser(arg))
+    if p.is_dir() and (p / "PKGBUILD").exists():
+        return quick_local_name(str(p))
+    return pkg_name(os.path.basename(arg.rstrip("/")))
 
 
 def cmd_uninstall(args):
@@ -1553,33 +2203,63 @@ def cmd_uninstall(args):
         elif a == "--config-only":
             config_only = True
         elif a in ("-h", "--help"):
-            print("pakt uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...")
+            print("pakt remove [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...")
             return
         elif a.startswith("-"):
-            die(f"unknown option for uninstall: {a}")
+            die(f"unknown option for remove: {a}")
         else:
-            targets.append(os.path.basename(a.rstrip("/")))
+            name = normalize_uninstall_target(a)
+            if name not in targets:
+                targets.append(name)
     if not targets:
-        die("usage: pakt uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...")
+        die("usage: pakt remove [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...")
     load_config()
     src = CONF.read_text()
     new_src, removed = edit_remove(src, targets)
     if not removed:
         die(f"not found in config: {' '.join(targets)}")
-    write_conf(new_src)
-    print("removed from config:", " ".join(targets))
     if config_only:
+        if dry:
+            print("config: remove", " ".join(targets))
+            return
+        write_conf(new_src)
+        print("removed from config:", " ".join(targets))
         return
+    inst = installed()
+    to_remove = [t for t in targets if t in inst]
+    not_installed = [t for t in targets if t not in inst]
+    if not to_remove:
+        write_conf(new_src)
+        print("removed from config:", " ".join(targets))
+        if not_installed:
+            print("not installed:", " ".join(not_installed))
+        print("nothing to uninstall")
+        return
+    if not_installed:
+        print("not installed:", " ".join(not_installed))
     if dry:
-        print("remove: pacman -Rns", " ".join(targets))
+        print("remove: pacman -Rns", " ".join(to_remove))
+        print("config: remove", " ".join(targets))
         return
-    if not confirm(f"Uninstall {' '.join(targets)}?", yes):
+    if not confirm(f"Uninstall {' '.join(to_remove)}?", yes):
         print("aborted.")
         return
     snapshot_state()
-    run_priv(["pacman", "-Rns", "--noconfirm", "--"] + targets)
+    run_priv(["pacman", "-Rns", "--noconfirm", "--"] + to_remove)
+    write_conf(new_src)
+    print("removed from config:", " ".join(targets))
     save_state()
     print("done")
+
+
+def cmd_install_alias(args):
+    warn("'pakt install' is deprecated — use 'pakt add'")
+    cmd_install(args)
+
+
+def cmd_uninstall_alias(args):
+    warn("'pakt uninstall' is deprecated — use 'pakt remove'")
+    cmd_uninstall(args)
 
 
 def cmd_pin(args):
@@ -1600,21 +2280,26 @@ def cmd_pin(args):
     if not specs:
         die("usage: pakt pin [--apply] <pkg>=<pkgver>-<pkgrel>...")
     cfg = load_config()
-    for s in specs:
-        if "=" not in s:
-            die(f"pin needs name=pkgver-pkgrel, got '{s}' (use 'pakt unpin' to drop a pin)")
+    for spec_str in specs:
+        if "=" not in spec_str:
+            die(f"pin needs name=pkgver-pkgrel, got '{spec_str}' (use 'pakt unpin' to drop a pin)")
+        msg = validate_pkg(spec_str)
+        if msg:
+            die(msg)
     active = {token_key(t) for t in cfg.active()}
     src = CONF.read_text()
-    for s in specs:
-        name, ver = s.split("=", 1)
+    pinned = []
+    for spec_str in specs:
+        name, ver = spec_str.split("=", 1)
         name = pkg_name(name)
         if name not in active:
             die(f"package '{name}' not found in config")
         src, changed = edit_pin(src, name, ver)
         if not changed:
             die(f"package '{name}' not found in config")
+        pinned.append(f"{name}={ver}")
     write_conf(src)
-    print("pinned:", " ".join(specs))
+    print("pinned:", " ".join(pinned))
     if apply:
         cmd_apply(["-y"] if yes else [])
 
@@ -1624,14 +2309,20 @@ def cmd_unpin(args):
         die("usage: pakt unpin <pkg>...")
     cfg = load_config()
     active = {token_key(t) for t in cfg.active()}
-    raw = CONF.read_text()
-    src = raw
-    for name in args:
+    src = CONF.read_text()
+    unpinned = []
+    for arg in args:
+        name = pkg_name(arg)
         if name not in active:
             die(f"package '{name}' not found in config")
         src, changed = edit_pin(src, name, None)
+        if changed:
+            unpinned.append(name)
+    if not unpinned:
+        print("nothing to unpin (no version pins on:", " ".join(args) + ")")
+        return
     write_conf(src)
-    print("unpinned:", " ".join(args))
+    print("unpinned:", " ".join(unpinned))
 
 
 def cmd_export(args):
@@ -1669,8 +2360,7 @@ def cmd_export(args):
         return
     if CONF.exists() and not force:
         die(f"{CONF} exists (use --force to overwrite, or --stdout to print)")
-    ROOT.mkdir(parents=True, exist_ok=True)
-    CONF.write_text(text)
+    write_conf(text)
     print(f"wrote {CONF}")
 
 
@@ -1696,17 +2386,29 @@ def cmd_edit(args):
         die("no editor found (set $VISUAL or $EDITOR)")
     backup = CONF.with_name(CONF.name + ".bak")
     shutil.copyfile(CONF, backup)
-    rc = subprocess.run([ed, str(CONF)]).returncode
+
+    def restore(reason):
+        try:
+            shutil.copyfile(backup, CONF)
+            backup.unlink()
+        except OSError:
+            pass
+        die(reason)
+
+    try:
+        rc = subprocess.run(shlex.split(ed) + [str(CONF)]).returncode
+    except OSError as e:
+        restore(f"cannot run editor '{ed}': {e}")
     if rc != 0:
-        die("editor failed")
+        restore("editor failed — previous config restored")
     try:
         cfg, errors, _ = parse_config(CONF.read_text())
     except OSError as e:
-        die(f"cannot read config after edit: {e}")
+        restore(f"cannot read config after edit: {e}")
     if errors:
         for line, msg in errors:
             print(f"line {line}: {msg}" if line else msg, file=sys.stderr)
-        die(f"invalid config (backup: {backup})")
+        restore("invalid config — previous config restored")
     backup.unlink()
     print("config ok")
     if yes or confirm("Apply now?"):
@@ -1717,6 +2419,7 @@ def cmd_edit(args):
 
 def cmd_list(args):
     all_ = False
+    no_header = False
     sort_by = "name"
     limit = 0
     filt = None
@@ -1738,12 +2441,16 @@ def cmd_list(args):
                 limit = int(args[i])
             except ValueError:
                 die("--limit needs a number")
+            if limit <= 0:
+                die("--limit must be positive")
         elif a in ("--filter", "-f"):
             i += 1
             if i >= len(args):
                 die("--filter needs a value")
             filt = args[i]
-        elif a in ("--no-header", "--no-summary", "-q"):
+        elif a in ("--no-header", "-q"):
+            no_header = True
+        elif a == "--no-summary":
             pass
         elif a in ("-h", "--help"):
             print("pakt list [--all] [--sort name|size|installed|group|help] [--limit N] [--filter Q]")
@@ -1756,6 +2463,8 @@ def cmd_list(args):
         return
     cfg = load_config()
     inst = installed()
+    qi = installed_info()
+    repos = repo_names()
     rows = []
     seen = set()
     for u, _ in cfg.uses:
@@ -1764,39 +2473,58 @@ def cmd_list(args):
             if base in seen:
                 continue
             seen.add(base)
-            src = "local" if local_path(tok) else ("aur" if tok.startswith("aur:") else "repo")
+            if local_path(tok):
+                src = "local"
+            elif tok.startswith("aur:") or base not in repos:
+                src = "aur"
+            else:
+                src = "repo"
             row = {
                 "name": base,
                 "installed": inst.get(base, "missing"),
+                "size": qi.get(base, {}).get("size", 0),
                 "group": u,
                 "src": src,
             }
             rows.append(row)
     if all_:
         for name in sorted(explicit() - seen):
-            rows.append({"name": name, "installed": inst.get(name, "missing"), "group": "-", "src": "extra"})
+            rows.append(
+                {
+                    "name": name,
+                    "installed": inst.get(name, "missing"),
+                    "size": qi.get(name, {}).get("size", 0),
+                    "group": "-",
+                    "src": "extra",
+                }
+            )
     if filt is not None:
         rows = [r for r in rows if any(filt in str(v) for v in r.values())]
     keys = {
         "name": lambda r: r["name"],
         "group": lambda r: (r["group"], r["name"]),
         "installed": lambda r: (r["installed"], r["name"]),
-        "size": lambda r: (0, r["name"]),
+        "size": lambda r: (r["size"], r["name"]),
     }
     if sort_by not in keys:
         die(f"unknown sort key '{sort_by}' (try 'help')")
-    rows.sort(key=keys[sort_by])
+    rows.sort(key=keys[sort_by], reverse=sort_by == "size")
     if limit:
         rows = rows[:limit]
+    if not rows:
+        print("no packages")
+        return
     w = max([len(r["name"]) for r in rows] + [4])
-    print(bold(f"{'NAME':<{w}}  {'INSTALLED':<20} {'GROUP':<8} SRC"))
+    if not no_header:
+        print(bold(f"{'NAME':<{w}}  {'INSTALLED':<20} {'SIZE':>10}  {'GROUP':<8} SRC"))
     for r in rows:
         name = f"{r['name']:<{w}}"
         inst_txt = f"{r['installed']:<20}"
         if r["installed"] == "missing":
             inst_txt = red(inst_txt)
+        size_txt = f"{human_size(r['size']):>10}" if r["installed"] != "missing" else f"{'-':>10}"
         grp = f"{r['group']:<8}"
-        print(f"{cyan(name)}  {inst_txt} {grp} {dim(r['src'])}")
+        print(f"{cyan(name)}  {inst_txt} {size_txt}  {grp} {dim(r['src'])}")
 
 
 def cmd_why(args):
@@ -1806,23 +2534,25 @@ def cmd_why(args):
     decl = {}
     for u, _ in cfg.uses:
         for tok in cfg.groups.get(u, []):
-            decl[token_key(tok)] = u
+            decl.setdefault(token_key(tok), []).append(u)
+    qi = installed_info()
     for t in args:
         name = token_key(t)
         print(f"{name}:")
         if name in decl:
-            print(f"  declared in group: {decl[name]}")
+            print("  declared in group: " + ", ".join(dict.fromkeys(decl[name])))
         else:
             print("  not declared in active groups")
-        p = subprocess.run(["pacman", "-Q", name], text=True, capture_output=True)
+        p = capture(["pacman", "-Q", name])
         if p.returncode == 0:
             print(f"  installed: {p.stdout.strip()}")
-            qi = out(["pacman", "-Qi", name])
-            for line in qi.splitlines():
-                if line.startswith("Install Reason"):
-                    print("  reason:" + line.split(":", 1)[1])
-                if line.startswith("Required By"):
-                    print("  required by:" + line.split(":", 1)[1])
+            info = qi.get(name, {})
+            if "reason" in info:
+                print(f"  reason: {info['reason']}")
+            if "required_by" in info:
+                print(f"  required by: {info['required_by']}")
+            if "depends" in info:
+                print(f"  depends on: {info['depends']}")
         else:
             print("  not installed")
 
@@ -1830,7 +2560,9 @@ def cmd_why(args):
 def aur_search(terms):
     q = urllib.parse.quote("+".join(terms), safe="")
     data = aur_rpc(f"https://aur.archlinux.org/rpc/v5/search/{q}?by=name-desc")
-    return (data or {}).get("results", [])
+    if data is None:
+        return None
+    return data.get("results", [])
 
 
 def human_age(ts):
@@ -1867,13 +2599,111 @@ def term_width(default=100):
         return default
 
 
-def print_aur(results):
-    """pacman -Ss style: repo/name version [+votes pop] [age] [installed] / description."""
+def wrap_words(text, width, indent=""):
+    """Word-wrap plain text to `width` columns; continuation lines get `indent`."""
+    words = text.split()
+    if not words:
+        return []
+    lines, cur = [], ""
+    for w in words:
+        cand = w if not cur else cur + " " + w
+        if len(cand) <= width or not cur:
+            cur = cand
+        else:
+            lines.append(indent + cur)
+            cur = w
+    if cur:
+        lines.append(indent + cur)
+    return lines
+
+
+def highlight_terms(text, terms, base="cat"):
+    """Bold+color every query term occurrence (case-insensitive, TTY only)."""
+    clean = [t for t in sorted(set(terms), key=len, reverse=True) if t]
+    if not clean or not _tty():
+        return text
+    suffix = "\x1b[36m" if base == "cyan" else ""
+    pat = re.compile("(" + "|".join(re.escape(t) for t in clean) + ")", re.I)
+    return pat.sub(lambda m: bold(yellow(m.group(0))) + suffix, text)
+
+
+def print_desc(desc, terms):
+    """Indented, wrapped, query-highlighted description block."""
+    width = max(40, term_width() - 4)
+    for line in wrap_words(desc, width):
+        print("    " + highlight_terms(line, terms))
+
+
+def parse_repo_search(raw):
+    """Parse `pacman -Ss` output into dicts (repo, name, ver, desc)."""
+    items = []
+    cur = None
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        if line[0] in " \t":
+            if cur is not None:
+                piece = line.strip()
+                if piece.startswith("[installed"):
+                    cur["installed"] = True
+                else:
+                    cur["desc"] = (cur["desc"] + " " + piece).strip()
+            continue
+        m = re.match(r"^(\S+?)/(\S+)\s+(\S+)(.*)$", line)
+        if m:
+            repo, name, ver, rest = m.groups()
+            cur = {
+                "repo": repo,
+                "name": name,
+                "ver": ver,
+                "installed": "[installed" in rest,
+                "desc": "",
+            }
+            items.append(cur)
+        elif cur is not None:
+            cur["desc"] = (cur["desc"] + " " + line.strip()).strip()
+    return items
+
+
+def print_repo(items, terms):
     inst = installed()
-    for r in sorted(results, key=lambda x: x.get("Name", "")):
+    for it in items:
+        head = [cyan(f"{it['repo']}/{highlight_terms(it['name'], terms, 'cyan')}"), bold(it["ver"])]
+        if it["installed"] or it["name"] in inst:
+            head.append(yellow("[installed]"))
+        print(" ".join(head))
+        if it["desc"]:
+            print_desc(it["desc"], terms)
+
+
+def aur_rank(r, terms):
+    """Relevance bucket: exact name, then prefix, then substring, then rest."""
+    name = (r.get("Name") or "").lower()
+    lows = [t.lower() for t in terms if t]
+    if not lows:
+        return 2
+    if any(name == t for t in lows):
+        return 0
+    if any(name.startswith(t) for t in lows):
+        return 1
+    return 2
+
+
+def print_aur(results, terms=()):
+    """repo/name version (+votes pop) [age] [installed] [out-of-date] / description."""
+    inst = installed()
+    ranked = sorted(
+        results,
+        key=lambda r: (
+            aur_rank(r, terms),
+            -float(r.get("Popularity") or 0),
+            (r.get("Name") or "").lower(),
+        ),
+    )
+    for r in ranked:
         name = r.get("Name", "")
         ver = r.get("Version", "")
-        head = [cyan("aur/" + name), bold(ver)]
+        head = [cyan("aur/" + highlight_terms(name, terms, "cyan")), bold(ver)]
         votes, pop = r.get("NumVotes"), r.get("Popularity")
         if votes is not None and pop is not None:
             head.append(green(f"(+{votes} {pop:.2f})"))
@@ -1884,10 +2714,12 @@ def print_aur(results):
             head.append(dim(f"[{age}]"))
         if name in inst:
             head.append(yellow("[installed]"))
+        if r.get("OutOfDate"):
+            head.append(red("[out-of-date]"))
         print(" ".join(head))
         desc = (r.get("Description") or "").strip()
         if desc:
-            print(f"    {desc}")
+            print_desc(desc, terms)
 
 
 def cmd_search(args):
@@ -1908,19 +2740,24 @@ def cmd_search(args):
     if not terms:
         die("usage: pakt search [--aur|--repo] <term>...")
     hits = False
+    aur_failed = False
     if mode in ("both", "repo"):
-        p = subprocess.run(["pacman", "-Ss", "--"] + terms, text=True, capture_output=True)
-        if p.stdout.strip():
-            print(bold(":: repos"))
-            sys.stdout.write(p.stdout)
+        p = capture(["pacman", "-Ss", "--"] + terms)
+        items = parse_repo_search(p.stdout)
+        if items:
+            print(bold(":: repos") + dim(f" ({len(items)})"))
+            print_repo(items, terms)
             hits = True
     if mode in ("both", "aur"):
         results = aur_search(terms)
-        if results:
-            print(bold(":: AUR"))
-            print_aur(results)
+        if results is None:
+            warn("AUR search failed (network or RPC error)")
+            aur_failed = True
+        elif results:
+            print(bold(":: AUR") + dim(f" ({len(results)})"))
+            print_aur(results, terms)
             hits = True
-    if not hits:
+    if not hits and not aur_failed:
         print("no matches")
 
 
@@ -1943,7 +2780,7 @@ def cmd_doctor(args):
             for line, msg in warnings:
                 print(f"  {yellow('warn')}: line {line}: {msg}" if line else f"  {yellow('warn')}: {msg}")
     print("tools:")
-    for t in ("pacman", "git", "curl", "makepkg", "systemctl"):
+    for t in ("pacman", "git", "makepkg", "systemctl"):
         if shutil.which(t):
             print(f"  {green('ok')}: {t}")
         else:
@@ -2036,6 +2873,8 @@ def cmd_rollback(args):
         for n, ver, _ in restore:
             print(f"  restore  {n} {ver}")
     if not added and not restore:
+        if lost:
+            die("cannot roll back, required archive(s) missing: " + ", ".join(lost))
         die("nothing that can be rolled back")
     if not confirm("Roll back?", yes):
         print("aborted.")
@@ -2049,7 +2888,40 @@ def cmd_rollback(args):
         asdeps = [n for n, _, _ in restore if not prev[n][1]]
         if asdeps:
             run_priv(["pacman", "-D", "--asdeps", "--"] + asdeps)
+    save_state()
+    try:
+        STATE_PREV.unlink()
+    except OSError:
+        pass
     print("done")
+
+
+def aur_upgrade_plan(cfg, inst, repos):
+    """Installed active AUR packages with a newer version upstream."""
+    names = []
+    for tok in cfg.active():
+        if local_path(tok) is not None or tok_ver(tok) is not None:
+            continue
+        name = tok_base(tok)
+        if name not in inst:
+            continue
+        if tok.startswith("aur:") or name not in repos:
+            if name not in names:
+                names.append(name)
+    names.sort()
+    if not names:
+        return []
+    vers = aur_versions(names)
+    if vers is None:
+        warn("AUR version lookup failed; skipping AUR upgrades")
+        return []
+    ups = []
+    for n in names:
+        latest = vers.get(n)
+        old = inst.get(n)
+        if latest and old and vercmp(latest, old) > 0:
+            ups.append((n, old, latest))
+    return ups
 
 
 def cmd_upgrade(args):
@@ -2068,40 +2940,92 @@ def cmd_upgrade(args):
             die(f"unknown option for upgrade: {a}")
     cfg = load_config()
     pinned = sorted({token_key(t) for u, _ in cfg.uses for t in cfg.groups.get(u, []) if tok_ver(t)})
+    inst = installed()
+    repos = repo_names()
     if check:
         print("repo updates:")
-        p = subprocess.run(["pacman", "-Qu"], text=True, capture_output=True)
+        p = capture(["pacman", "-Qu"])
         print(p.stdout.rstrip() if p.stdout.strip() else "  none")
-        aur_tokens = [
-            token_key(t)
-            for u, _ in cfg.uses
-            for t in cfg.groups.get(u, [])
-            if t.startswith("aur:") or (tok_base(t) not in repo_names() and local_path(t) is None)
-        ]
-        if aur_tokens:
-            vers = aur_versions(sorted(set(aur_tokens)))
-            inst = installed()
-            ups = [f"{n} {inst.get(n,'?')} -> {v}" for n, v in vers.items() if inst.get(n) != v]
-            print("AUR updates:")
-            print("\n".join("  " + x for x in ups) if ups else "  none")
+        print("AUR updates:")
+        ups = aur_upgrade_plan(cfg, inst, repos)
+        print("\n".join(f"  {n} {o} -> {v}" for n, o, v in ups) if ups else "  none")
         return
+    plan = make_plan(cfg)
+    err = pinned_error(plan)
+    if err:
+        die(err)
     cmd = ["pacman", "-Syu", "--noconfirm"]
     if pinned:
         cmd += ["--ignore", ",".join(pinned)]
     if dry:
         print(" ".join(cmd))
+        print_plan(plan)
+        for n, o, v in aur_upgrade_plan(cfg, inst, repos):
+            print(f"upgrade (AUR): {n} {o} -> {v}")
         return
     if not confirm("Upgrade system?", yes):
         print("aborted.")
         return
     snapshot_state()
     run_priv(cmd)
-    p = make_plan(cfg)
+    repos = repo_names()
+    inst = installed()
+    p = make_plan(cfg, refresh=True)
+    ups = aur_upgrade_plan(cfg, inst, repos)
     print_plan(p)
+    for n, o, v in ups:
+        print(f"upgrade (AUR): {n} {o} -> {v}")
     run_plan(p, cfg)
+    for n, _o, _v in ups:
+        install_aur(n, force=True)
     shell_apply(cfg)
     save_state()
     print("done")
+
+
+def docs_file():
+    """Locate the HTML cheatsheet: repo layout first, then install location."""
+    here = Path(__file__).resolve().parent
+    for cand in (
+        here / "docs" / "pakt-cheatsheet.html",
+        here / "pakt-cheatsheet.html",
+        Path("/usr/share/doc/pakt/pakt-cheatsheet.html"),
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def cmd_docs(args):
+    path_only = False
+    for a in args:
+        if a in ("-p", "--path"):
+            path_only = True
+        elif a in ("-h", "--help"):
+            print(SUBHELP["docs"])
+            return
+        else:
+            die(f"unknown option for docs: {a}")
+    f = docs_file()
+    if f is None:
+        die("cheatsheet not found (looked for docs/pakt-cheatsheet.html and /usr/share/doc/pakt/)")
+    if path_only or not sys.stdout.isatty():
+        print(f)
+        return
+    opener = os.environ.get("BROWSER") or shutil.which("xdg-open") or shutil.which("open")
+    if opener:
+        try:
+            subprocess.Popen(
+                shlex.split(opener) + [str(f)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            print(f"opening {f}")
+            return
+        except OSError:
+            pass
+    print(f)
 
 
 def cmd_completions(args):
@@ -2111,7 +3035,7 @@ def cmd_completions(args):
         r"""_pakt() {
   local cur
   cur=${COMP_WORDS[COMP_CWORD]}
-  local cmds="apply upgrade install uninstall status doctor clean why list use search pin unpin rollback export init edit completions fmt help version"
+  local cmds="apply upgrade add remove status doctor clean why list use groups search pin unpin rollback export init edit completions docs fmt help version"
   if ((COMP_CWORD == 1)); then
     COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
     return
@@ -2122,7 +3046,7 @@ def cmd_completions(args):
       groups=$(awk '$1=="group"{print $2}' "$HOME/.pakt/pakt.conf" 2>/dev/null)
       COMPREPLY=($(compgen -W "$groups" -- "$cur"))
       ;;
-    install|uninstall|why)
+    add|remove|install|uninstall|why)
       COMPREPLY=($(compgen -W "$(pacman -Qq 2>/dev/null)" -- "$cur"))
       ;;
   esac
@@ -2140,18 +3064,21 @@ usage: pakt [--root DIR] <command> [options]
                                       install missing + build missing AUR/local
   upgrade [-n|--dry-run] [-y|--yes] [--check]
                                       pacman -Syu (pins held) + AUR/local + reconcile
-  install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>...
-                                      add to config and install only named item(s)
-  uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...
+  add [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] [--rebuild-local] <pkg|dir|git-url>...
+                                      add to config and install only named item(s);
+                                      a name with no exact match lists repo/AUR hits to pick from
+  remove [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...
                                       remove from config and uninstall (pacman -Rns)
+  (install / uninstall are deprecated aliases of add / remove)
   status                              show what apply would do (read-only)
-  doctor                              validate config, tools, conflicts, AUR, disk
+  doctor                              validate config and check required tools
   clean [-n|--dry-run] [-y|--yes] [--all] [--orphans]
                                       remove build dirs, caches, old archives
   why <pkg>...                        declaration, install reason, deps
   list [--all] [--sort name|size|installed|group] [--limit N] [--filter Q]
                                       declared packages, version, group, source
   use <group>...                      set the active groups in the 'use' line
+  groups                              list defined groups (active marked, package counts)
   search [--aur|--repo] <term>...     search repos and AUR
   pin [--apply] [-y|--yes] <pkg>=<pkgver>-<pkgrel>...
   unpin <pkg>...                      drop version pins (back to latest)
@@ -2160,6 +3087,7 @@ usage: pakt [--root DIR] <command> [options]
   init                                write a starter pakt.conf
   edit [-y|--yes]                     edit pakt.conf in $EDITOR, validate, offer apply
   completions bash                    print bash completion script
+  docs [--path]                       open the HTML cheatsheet (prints path if headless)
   fmt [FILE]                          canonicalize pakt.conf (stdin or FILE → stdout)
   help <command> | version
 
@@ -2170,14 +3098,17 @@ User-only extras: services { enable unit ... }, aliases { ll=ls -l }, bashrc { .
 SUBHELP = {
     "apply": "pakt apply [-n|--dry-run] [-y|--yes] [--prune] [--rebuild-local]",
     "upgrade": "pakt upgrade [-n|--dry-run] [-y|--yes] [--check]",
-    "install": "pakt install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>...",
-    "uninstall": "pakt uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...",
+    "add": "pakt add [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] [--rebuild-local] <pkg|dir|git-url>...\n  exact name installs directly; otherwise matching repo/AUR packages are listed to pick from\n  a git URL (https:// or ssh/git@) is cloned (default branch, depth 1) to\n  <root>/remote/<name> and recorded as local:<path>",
+    "remove": "pakt remove [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...",
+    "install": "pakt install is a deprecated alias of 'pakt add'\npakt add [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] [--rebuild-local] <pkg|dir>...",
+    "uninstall": "pakt uninstall is a deprecated alias of 'pakt remove'\npakt remove [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...",
     "status": "pakt status — show what apply would do (read-only)",
-    "doctor": "pakt doctor — validate config, tools, conflicts",
+    "doctor": "pakt doctor — validate config and check required tools",
     "clean": "pakt clean [-n|--dry-run] [-y|--yes] [--all] [--orphans]",
     "why": "pakt why <pkg>...",
     "list": "pakt list [--all] [--sort KEY] [--limit N] [--filter Q]",
     "use": "pakt use <group>... — rewrite the 'use { ... }' line",
+    "groups": "pakt groups — list defined groups (active marked) with package counts",
     "search": "pakt search [--aur|--repo] <term>...",
     "pin": "pakt pin [--apply] [-y|--yes] <pkg>=<pkgver>-<pkgrel>...",
     "unpin": "pakt unpin <pkg>...",
@@ -2186,6 +3117,7 @@ SUBHELP = {
     "init": "pakt init — write a starter pakt.conf",
     "edit": "pakt edit [-y|--yes]",
     "completions": "pakt completions bash",
+    "docs": "pakt docs [--path] — open the HTML cheatsheet in $BROWSER / xdg-open (prints the path when headless)",
     "fmt": "pakt fmt [FILE] — canonicalize pakt.conf (comments and order preserved)",
     "version": "pakt version",
 }
@@ -2214,15 +3146,19 @@ def main(argv):
     dispatch = {
         "apply": cmd_apply,
         "upgrade": cmd_upgrade,
-        "install": cmd_install,
-        "uninstall": cmd_uninstall,
+        "add": cmd_install,
+        "remove": cmd_uninstall,
+        "install": cmd_install_alias,
+        "uninstall": cmd_uninstall_alias,
         "status": cmd_status,
         "doctor": cmd_doctor,
         "clean": cmd_clean,
         "why": cmd_why,
         "list": cmd_list,
         "use": cmd_use,
+        "groups": cmd_groups,
         "fmt": cmd_fmt,
+        "docs": cmd_docs,
         "search": cmd_search,
         "pin": cmd_pin,
         "unpin": cmd_unpin,
@@ -2235,13 +3171,15 @@ def main(argv):
     if cmd in dispatch:
         try:
             dispatch[cmd](rest)
-        except RuntimeError as e:
+        except (RuntimeError, OSError, ConfigError) as e:
             die(str(e))
         except KeyboardInterrupt:
             sys.exit(130)
         return
     if cmd == "help":
-        if rest and rest[0] in SUBHELP:
+        if rest and rest[0] == "cheatsheet":
+            print(SUBHELP["docs"])
+        elif rest and rest[0] in SUBHELP:
             print(SUBHELP[rest[0]])
         else:
             print(HELP)
@@ -2256,4 +3194,17 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    try:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    except (AttributeError, ValueError):
+        pass
+    try:
+        main(sys.argv[1:])
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pakt — cheatsheet</title>
+<style>
+  :root {
+    --paper: #eef0ea;
+    --panel: #e1e6e0;
+    --ink: #131a1c;
+    --muted: #5a686e;
+    --rule: #c3ccc7;
+    --accent: #1793d1;
+    --accent-ink: #0c5f8a;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper:#12181a; --panel:#172023; --ink:#dde5e4; --muted:#8c9c9f; --rule:#2a373b; --accent:#4fb6e8; --accent-ink:#8fd2f3; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--sans); font-size: 12.5px; line-height: 1.4; }
+  .sheet { width: 100%; max-width: none; margin: 0; padding: 2vh 5vw 2vh; }
+
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; border-bottom: 3px solid var(--ink); padding-bottom: 6px; margin-bottom: 10px; }
+  h1 { font-family: var(--mono); font-size: 34px; letter-spacing: -0.04em; margin: 0; line-height: 1; }
+  h1 em { font-style: normal; color: var(--accent); }
+  .sub { color: var(--muted); font-size: 12px; }
+  .sub b { color: var(--ink); font-weight: 600; }
+
+  .grid { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: 1.2vh 5%; align-items: start; }
+  .col { display: grid; gap: 1.2vh; min-width: 0; align-content: start; }
+  @media (max-width: 760px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+  section { min-width: 0; overflow: hidden; }
+  h2 { font-family: var(--serif); font-size: 19px; margin: 0 0 5px; padding-bottom: 3px; border-bottom: 2px solid var(--ink); display: flex; justify-content: space-between; align-items: baseline; }
+  h2 span { font-family: var(--mono); font-size: 10px; color: var(--muted); font-weight: 400; }
+
+  .l { display: grid; grid-template-columns: fit-content(52%) minmax(0, 1fr); gap: 1px 14px; padding: 4px 0; border-bottom: 1px dotted var(--rule); align-items: baseline; }
+  .l:last-child { border-bottom: 0; }
+  .l code, code.k { font-family: var(--mono); font-size: 12.5px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .l code > code, .l code .k { font-size: 12px; }
+  .l .d { font-size: 13px; }
+  .l .p { color: var(--muted); }
+  .l .d { color: var(--ink); }
+  .l .d small { color: var(--muted); }
+
+  .side .l { grid-template-columns: fit-content(44%) minmax(0, 1fr); padding: 3px 0; }
+  .side .l code, .side code.k { font-size: 11.5px; }
+  .side .l .d { font-size: 12px; }
+  .side h2 { font-size: 16px; }
+  pre { font-family: var(--mono); font-size: 11px; line-height: 1.45; background: var(--panel); border-left: 2px solid var(--accent); padding: 6px 8px; margin: 0 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .c { color: var(--muted); }
+  .a { color: var(--accent-ink); }
+  .w { color: var(--warn, #9a4b12); }
+
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; }
+  ul { margin: 0; padding: 0 0 0 14px; }
+  li { margin: 2px 0; }
+  footer { border-top: 1px solid var(--rule); margin-top: 4px; padding-top: 5px; color: var(--muted); font-size: 10.5px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
+  @media print {
+    @page { margin: 5mm; size: A4 landscape; }
+    :root { --paper:#fff; --panel:#f2f2f0; --ink:#000; --muted:#444; --rule:#bbb; --accent:#000; --accent-ink:#000; }
+    body { font-size: 8.2pt; }
+    .sheet { padding: 0; }
+    .grid { grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: 6px 10px; }
+    .col { gap: 6px; }
+    header { margin-bottom: 5px; }
+    h1 { font-size: 22pt; }
+    section { break-inside: avoid; }
+    .l code { font-size: 7.6pt; }
+    pre { font-size: 7.4pt; }
+  }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <header>
+    <h1>pak<em>t</em></h1>
+    <div class="sub"><b>v0.2.0</b> · declarative package sets for Arch · pacman stays authoritative · one script, one config</div>
+  </header>
+
+  <div class="grid">
+    <div class="col">
+  <section>
+    <h2>Converge</h2>
+    <div class="l"><code>status</code><span class="d">read-only plan</span></div>
+    <div class="l"><code>apply <span class="p">[-n] [-y] [--prune] [--rebuild-local]</span></code><span class="d">install missing + AUR/local + services/shell</span></div>
+    <div class="l"><code>upgrade <span class="p">[-n] [-y] [--check]</span></code><span class="d">pacman -Syu (pins held) + AUR upgrades + apply</span></div>
+    <div class="l"><code>rollback <span class="p">[-y]</span></code><span class="d">undo last state.prev</span></div>
+  </section>
+  <section>
+    <h2>Edit config <span>pakt help &lt;cmd&gt;</span></h2>
+    <div class="l"><code>add <span class="p">[-g G] [-y] [--no-apply] [--path DIR] [--rebuild-local] &lt;pkg|dir|git-url&gt;…</span></code><span class="d">declare + install (group default <code class="k">base</code>)</span></div>
+    <div class="l"><code>remove <span class="p">[-n] [-y] [--config-only] &lt;pkg|dir&gt;…</span></code><span class="d">un-declare + <code class="k">pacman -Rns</code> if installed</span></div>
+    <div class="l"><code>use &lt;group&gt;…</code><span class="d">rewrite <code class="k">use { … }</code></span></div>
+    <div class="l"><code>edit <span class="p">[-y]</span></code><span class="d">$EDITOR → validate → offer apply</span></div>
+    <div class="l"><code>pin <span class="p">[--apply] [-y]</span> pkg=ver-rel…</code><span class="d">write <code class="k">name=version</code></span></div>
+    <div class="l"><code>unpin &lt;pkg&gt;…</code><span class="d">drop pin</span></div>
+    <div class="l"><code>fmt <span class="p">[FILE]</span></code><span class="d">canonical layout → stdout</span></div>
+    <div class="l"><code>init</code><span class="d">starter pakt.conf</span></div>
+    <div class="l"><code>export <span class="p">[--force|--stdout]</span></code><span class="d">config from explicit pkgs</span></div>
+  </section>
+  <section>
+    <h2>Inspect</h2>
+    <div class="l"><code>list <span class="p">[--all] [--sort name|size|installed|group] [--limit N] [--filter Q] [--no-header]</span></code><span class="d">active pkgs: version, size, group, src</span></div>
+    <div class="l"><code>groups</code><span class="d">defined groups, <code class="k">*</code> = active</span></div>
+    <div class="l"><code>why &lt;pkg&gt;…</code><span class="d">group, reason, required-by, deps</span></div>
+    <div class="l"><code>search <span class="p">[--aur|--repo] &lt;term&gt;…</span></code><span class="d">repos + AUR, ranked by name</span></div>
+    <div class="l"><code>doctor</code><span class="d">validate config + tools</span></div>
+  </section>
+  <section>
+    <h2>Upkeep</h2>
+    <div class="l"><code>clean <span class="p">[-n] [-y] [--all] [--orphans]</span></code><span class="d">build dirs; --all: store+cache; --orphans: -Qdtq</span></div>
+    <div class="l"><code>completions bash</code><span class="d">bash completion script</span></div>
+    <div class="l"><code>help [cmd] · version</code><span class="d"></span></div>
+  </section>
+      <section>
+        <h2>Flags <span>per command</span></h2>
+        <div class="l"><code>apply -n | --dry-run</code><span class="d">print plan, change nothing</span></div>
+        <div class="l"><code>apply -y | --yes</code><span class="d">skip the confirmation prompt</span></div>
+        <div class="l"><code>apply --prune</code><span class="d"><code class="k">pacman -Rns</code> explicit packages not declared in active groups</span></div>
+        <div class="l"><code>apply --rebuild-local</code><span class="d">rebuild <code class="k">local:</code> packages even when versions match</span></div>
+        <div class="l"><code>upgrade -n | -y | --check</code><span class="d">dry-run · no prompt · list repo + AUR updates without root</span></div>
+        <div class="l"><code>add -g | --group G</code><span class="d">target group (default <code class="k">base</code>)</span></div>
+        <div class="l"><code>add -y | --yes</code><span class="d">skip prompt</span></div>
+        <div class="l"><code>add --no-apply</code><span class="d">config only, offline — no AUR check, no install</span></div>
+        <div class="l"><code>add --path DIR</code><span class="d">treat DIR as a local PKGBUILD dir (repeatable)</span></div>
+        <div class="l"><code>add --rebuild-local</code><span class="d">force rebuild of a <code class="k">local:</code> package</span></div>
+        <div class="l"><code>remove -n | --dry-run</code><span class="d">print what would be removed</span></div>
+        <div class="l"><code>remove -y | --yes</code><span class="d">skip prompt</span></div>
+        <div class="l"><code>remove --config-only</code><span class="d">edit config only, keep packages installed</span></div>
+        <div class="l"><code>clean -n | -y</code><span class="d">dry-run · skip prompt</span></div>
+        <div class="l"><code>clean --all</code><span class="d">also drop <code class="k">store/</code> and cache</span></div>
+        <div class="l"><code>clean --orphans</code><span class="d">remove <code class="k">pacman -Qdtq</code> orphans</span></div>
+        <div class="l"><code>list --all</code><span class="d">include undeclared explicit packages</span></div>
+        <div class="l"><code>list --sort KEY</code><span class="d"><code class="k">name | size | installed | group</code></span></div>
+        <div class="l"><code>list --limit N</code><span class="d">first N rows (must be &gt; 0)</span></div>
+        <div class="l"><code>list --filter Q</code><span class="d">case-sensitive substring on any column</span></div>
+        <div class="l"><code>list --no-header</code><span class="d">drop the header row</span></div>
+        <div class="l"><code>search --aur | --repo</code><span class="d">limit to AUR or sync repos</span></div>
+        <div class="l"><code>pin --apply -y</code><span class="d">apply the pinned set right away</span></div>
+        <div class="l"><code>export --force</code><span class="d">overwrite an existing pakt.conf</span></div>
+        <div class="l"><code>export --stdout</code><span class="d">print instead of writing</span></div>
+        <div class="l"><code>edit -y</code><span class="d">apply without asking if config is valid</span></div>
+        <div class="l"><code>--root DIR</code><span class="d">global leading flag: alternate state dir</span></div>
+      </section>
+    </div>
+    <div class="col side">
+  <section>
+    <h2>Config <span>~/.pakt/pakt.conf</span></h2>
+    <pre><span class="c"># no quotes, whitespace separated, # comment</span>
+  use { base dev }
+
+  group base {
+base linux linux-firmware
+jq=1.8.1-2            <span class="c"># pin</span>
+aur:spotify           <span class="c"># force AUR</span>
+local:~/Projects/pakt <span class="c"># PKGBUILD dir</span>
+  }
+
+  group dev { helix rust git }
+
+  services {              <span class="c"># systemctl --user</span>
+enable pipewire.socket
+mask bluetooth.service
+  }
+  aliases { ll=ls -l }
+  bashrc {
+export EDITOR=helix   <span class="c"># → ~/.pakt/pakt.bashrc</span>
+  }</pre>
+    <div class="two">
+      <span class="d"><code class="k">use { }</code> active groups</span>
+      <span class="d"><code class="k">group X { }</code> pkgs</span>
+      <span class="d"><code class="k">services { }</code> user units</span>
+      <span class="d"><code class="k">aliases { }</code> name=value</span>
+      <span class="d"><code class="k">bashrc { }</code> verbatim shell</span>
+      <span class="d"><code class="k">local:D</code> makepkg dir</span>
+    </div>
+  </section>
+  <section>
+    <h2>Tokens &amp; resolution</h2>
+    <div class="l"><code>name</code><span class="d">repo if in sync repos, else AUR</span></div>
+    <div class="l"><code>aur:name</code><span class="d">force AUR build</span></div>
+    <div class="l"><code>name=ver-rel</code><span class="d">pin; needs archive in store/ or pacman cache</span></div>
+    <div class="l"><code>local:/abs/dir</code><span class="d">rebuilds when pkgver-pkgrel differs</span></div>
+    <div class="l"><code>.</code> <code>./dir</code> <code>/dir</code><span class="d">add/remove → local:abs</span></div>
+        <div class="l"><code>https://…/pkg.git</code> <code>git@host:pkg</code><span class="d">add: default branch, depth 1 → <code class="k">~/.pakt/remote/&lt;name&gt;</code> as local:; apply/upgrade pull --ff-only</span></div>
+        <div class="l"><code>--path DIR</code><span class="d">always local: must contain PKGBUILD (no name fallback)</span></div>
+    <div class="l"><code>add arg order</code><span class="d"><code class="k">local:D</code> → git URL → path/dir with PKGBUILD → name</span></div>
+        <div class="l"><code>name</code><span class="d">installed → repo → AUR; else numbered picker (non-TTY: list + exit 1); else error</span></div>
+    <div class="l"><code>install</code>/<code>uninstall</code><span class="d">deprecated aliases of add/remove</span></div>
+  </section>
+    </div>
+  </div>
+
+  <footer>
+    <span>pakt 0.2.0 cheatsheet · <code>pakt help</code> for the same data online</span>
+    <span>docs/pakt-cheatsheet.html · Ctrl+P = 1 A4 landscape page</span>
+  </footer>
+</div>
+</body>
+</html>

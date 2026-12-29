@@ -1,15 +1,32 @@
 #!/usr/bin/env python3
 """Tests for pakt (python). Mock pacman/makepkg/systemctl on PATH; no system changes."""
 
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import os
 import shutil
 import subprocess
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent.parent
 PAKT = HERE / "pakt"
+
+
+def load_pakt_module() -> Any:
+    """Import the ``pakt`` script as a module for unit-level tests."""
+    loader = importlib.machinery.SourceFileLoader("paktmod", str(PAKT))
+    spec = importlib.util.spec_from_loader("paktmod", loader)
+    if spec is None:
+        raise RuntimeError("cannot create import spec for pakt")
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
 
 MOCK_PACMAN = r"""#!/usr/bin/env bash
 S=$MOCK_STATE
@@ -35,12 +52,26 @@ case $1 in
     echo "${b%%-[0-9]*}"
     ;;
   -Qi)
-    n=${2:-}
-    grep "^$n " "$S/installed" >/dev/null || exit 1
-    echo "Name            : $n"
-    echo "Installed Size  : 1.00 MiB"
-    echo "Install Reason  : Explicitly installed"
-    echo "Required By     : None"
+    if [[ -z ${2:-} ]]; then
+      while read -r n v; do
+        [[ -z $n ]] && continue
+        echo "Name            : $n"
+        echo "Version         : $v"
+        echo "Installed Size  : 1.00 MiB"
+        echo "Install Reason  : Explicitly installed"
+        echo "Required By     : None"
+        echo "Depends On      : None"
+        echo
+      done < "$S/installed"
+    else
+      n=${2:-}
+      grep "^$n " "$S/installed" >/dev/null || exit 1
+      echo "Name            : $n"
+      echo "Installed Size  : 1.00 MiB"
+      echo "Install Reason  : Explicitly installed"
+      echo "Required By     : None"
+      echo "Depends On      : None"
+    fi
     ;;
   -S)
     for p in "$@"; do
@@ -96,15 +127,28 @@ echo "makepkg $*"
 """
 
 MOCK_GIT = r"""#!/usr/bin/env bash
-# git clone --depth 1 --quiet URL DIR
+# git clone --depth 1 --quiet URL DIR | git -C DIR pull|fetch|reset|rev-parse ...
 echo "git $*" >>"$MOCK_STATE/calls"
+if [[ ${1:-} == "clone" && $* == *broken* ]]; then
+  echo "fatal: repository not found" >&2
+  exit 1
+fi
+if [[ ${1:-} == "-C" ]]; then
+  if [[ ${3:-} == "rev-parse" ]]; then echo "deadbeef"; fi
+  exit 0
+fi
 dir="${!#}"
-mkdir -p "$dir"
+mkdir -p "$dir/.git"
 name=$(basename "$dir")
 cat >"$dir/.SRCINFO" <<EOF
 pkgbase = $name
 	pkgver = 1.0
 	pkgrel = 1
+EOF
+cat >"$dir/PKGBUILD" <<EOF
+pkgname=$name
+pkgver=1.0
+pkgrel=1
 EOF
 """
 
@@ -168,23 +212,23 @@ class PaktTest(unittest.TestCase):
     def test_init_edit_flow(self):
         self.pakt("init")
         self.assertTrue((self.root / "pakt.conf").exists())
-        self.pakt("install", "--no-apply", "helix", "btop")
+        self.pakt("add", "--no-apply", "helix", "btop")
         c = self.conf()
         self.assertIn("  helix\n", c)
         self.assertIn("  btop\n", c)
-        self.pakt("install", "--no-apply", "-g", "kde", "dolphin")
+        self.pakt("add", "--no-apply", "-g", "kde", "dolphin")
         c = self.conf()
         self.assertIn("group kde {", c)
         self.assertIn("dolphin", c)
         self.pakt("use", "base", "kde")
         self.assertIn("use { base kde }", self.conf())
-        self.pakt("uninstall", "--config-only", "btop")
+        self.pakt("remove", "--config-only", "btop")
         c = self.conf()
         self.assertNotIn("  btop\n", c)
         self.assertIn("  helix\n", c)
         self.assertNotEqual(
             subprocess.run(
-                [str(PAKT), "--root", str(self.root), "uninstall", "--config-only", "nope"],
+                [str(PAKT), "--root", str(self.root), "remove", "--config-only", "nope"],
                 env=self.env,
                 capture_output=True,
             ).returncode,
@@ -196,11 +240,7 @@ class PaktTest(unittest.TestCase):
         )
 
     def test_search_falls_back_to_aur(self):
-        import importlib.machinery, importlib.util, io, contextlib, types
-
-        spec = importlib.util.spec_from_loader("paktmod", importlib.machinery.SourceFileLoader("paktmod", str(PAKT)))
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
+        m = load_pakt_module()
         m.aur_rpc = lambda url: {"results": [{"Name": "floorp-bin", "Version": "12.21.6-1"}]}
         real_run = m.subprocess.run
         m.subprocess.run = lambda cmd, **kw: types.SimpleNamespace(stdout="", returncode=1) if cmd[0] == "pacman" else real_run(cmd, **kw)
@@ -232,8 +272,8 @@ class PaktTest(unittest.TestCase):
             "use { base }\ngroup base {\n  a\n}\nservices {\n  enable foo.service\n}\n"
             "aliases {\n  ll=ls -l\n}\nbashrc {\n  export EDITOR=helix\n}\n"
         )
-        self.pakt("install", "--no-apply", "-g", "base", "b")
-        self.pakt("uninstall", "--config-only", "a")
+        self.pakt("add", "--no-apply", "-g", "base", "b")
+        self.pakt("remove", "--config-only", "a")
         c = self.conf()
         self.assertIn("enable foo.service", c)
         self.assertIn("ll=ls -l", c)
@@ -291,14 +331,14 @@ class PaktTest(unittest.TestCase):
 
     def test_pin_unpin(self):
         self.pakt("init")
-        self.pakt("install", "--no-apply", "-g", "base", "jq")
+        self.pakt("add", "--no-apply", "-g", "base", "jq")
         self.pakt("pin", "jq=1.8.1-2")
         self.assertIn("\n  jq=1.8.1-2\n", self.conf())
         self.pakt("unpin", "jq")
         self.assertNotIn("\n  jq=1.8.1-2\n", self.conf())
         self.assertIn("  jq\n", self.conf())
         # aur: prefix survives
-        self.pakt("install", "--no-apply", "-g", "base", "aur:spotify")
+        self.pakt("add", "--no-apply", "-g", "base", "aur:spotify")
         self.pakt("pin", "aur:spotify=1.2.3-1")
         self.assertIn("\n  aur:spotify=1.2.3-1\n", self.conf())
         self.pakt("unpin", "spotify")
@@ -331,7 +371,7 @@ class PaktTest(unittest.TestCase):
         pkg = self.tmp / "mypkg"
         pkg.mkdir()
         (pkg / "PKGBUILD").write_text("pkgname=mypkg\n")
-        self.pakt("install", "-y", str(pkg))
+        self.pakt("add", "-y", str(pkg))
         self.assertIn(f"local:{pkg}", self.conf())
         self.assertIn("makepkg -f --noconfirm", self.calls())
         self.assertIn("pacman -U --noconfirm", self.calls())
@@ -422,6 +462,419 @@ class PaktTest(unittest.TestCase):
         p = subprocess.run([str(PAKT), "--root", str(self.root), "fmt"], env=self.env, text=True, capture_output=True, input="use { nope }\n")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("unknown group 'nope'", p.stderr)
+
+    def test_install_rejects_unknown_package(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        conf = "use { base }\ngroup base {\n  helix\n}\n"
+        (self.root / "pakt.conf").write_text(conf)
+        m = load_pakt_module()
+        m.ROOT = self.root
+        m.CONF = self.root / "pakt.conf"
+        m.installed = dict
+        m.repo_names = lambda: {"helix"}
+        m.aur_rpc = lambda url: {"results": []}
+        m.install_candidates = lambda name: []
+        err, buf = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stderr(err),
+            contextlib.redirect_stdout(buf),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            m.cmd_install(["help"])
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("not found in official repos or AUR: help", err.getvalue())
+        self.assertEqual((self.root / "pakt.conf").read_text(), conf)
+
+    def test_install_fuzzy_lists_candidates_and_picks(self):
+        m = load_pakt_module()
+        cands = [
+            {
+                "source": "repo",
+                "label": "extra/floorp-bin",
+                "name": "floorp-bin",
+                "ver": "12.1-1",
+                "meta": "",
+                "desc": "browser",
+                "installed": False,
+            },
+            {
+                "source": "aur",
+                "label": "aur/floorp",
+                "name": "floorp",
+                "ver": "12.2-1",
+                "meta": "+27 0.43",
+                "desc": "",
+                "installed": False,
+            },
+        ]
+        self.assertEqual(m.pick_candidate(cands, "2")["name"], "floorp")
+        self.assertEqual(m.pick_candidate(cands, "floorp-bin")["name"], "floorp-bin")
+        self.assertIsNone(m.pick_candidate(cands, ""))
+        self.assertIsNone(m.pick_candidate(cands, "9"))
+        # non-interactive (tests run without a tty): list + hint, not a silent fail
+        m.install_candidates = lambda name: cands
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            chosen = m.choose_install_candidate("floorp")
+        self.assertIsNone(chosen)
+        out = buf.getvalue()
+        self.assertIn("[1] extra/floorp-bin 12.1-1", out)
+        self.assertIn("[2] aur/floorp 12.2-1 (+27 0.43)", out)
+        self.assertIn("pakt add <name>", err.getvalue())
+
+    def test_install_activates_inactive_group(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { dev }\ngroup dev {\n  jq\n}\ngroup base {\n}\n")
+        p = self.pakt("add", "--no-apply", "helix")
+        self.assertIn("activated group 'base'", p.stdout)
+        c = self.conf()
+        self.assertIn("use { dev base }", c)
+        self.assertIn("  helix\n", c)
+
+    def test_uninstall_not_installed_only_edits_config(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n  helix ghost\n}\n")
+        p = self.pakt("remove", "-y", "ghost")
+        self.assertIn("not installed: ghost", p.stdout)
+        self.assertIn("nothing to uninstall", p.stdout)
+        self.assertNotIn("ghost", self.conf())
+        self.assertIn("helix", self.conf())
+        self.assertNotIn("pacman -Rns", self.calls())
+
+    def test_install_abort_leaves_config_untouched(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        conf = "use { base }\ngroup base {\n  helix\n}\n"
+        (self.root / "pakt.conf").write_text(conf)
+        p = self.pakt("add", "jq")
+        self.assertIn("aborted.", p.stdout)
+        self.assertNotIn("added to group", p.stdout)
+        self.assertEqual(self.conf(), conf)
+
+    def test_install_does_not_duplicate_across_groups(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base dev }\ngroup base {\n  helix\n}\ngroup dev {\n}\n")
+        p = self.pakt("add", "--no-apply", "-g", "dev", "helix")
+        self.assertIn("already in group 'base': helix", p.stdout)
+        self.assertNotIn("added to group", p.stdout)
+        self.assertEqual(self.conf().count("helix"), 1)
+
+    def test_add_from_git_url_and_refresh(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n  helix\n}\n")
+        url = "https://example.test/remote-pkg.git"
+        p = self.pakt("add", "-y", url)
+        self.assertIn("remote: cloned remote-pkg", p.stdout)
+        c = self.conf()
+        self.assertIn("local:", c)
+        self.assertIn("remote/remote-pkg", c)
+        self.assertIn(f"git clone --depth 1 --quiet {url}", self.calls())
+        self.assertIn("remote-pkg 1.0", (self.state / "installed").read_text())
+        # second add refreshes the clone instead of re-cloning
+        p = self.pakt("add", "-y", url)
+        self.assertIn("remote: updated remote-pkg", p.stdout)
+        self.assertIn("already in group 'base'", p.stdout)
+        # apply/upgrade refresh remote clones
+        self.pakt("apply", "-y")
+        self.assertIn("git -C", self.calls())
+        self.assertIn("pull --ff-only", self.calls())
+        # remove accepts the URL
+        self.pakt("remove", "-y", url)
+        self.assertIn("pacman -Rns --noconfirm -- remote-pkg", self.calls())
+        self.assertNotIn("remote/remote-pkg", self.conf())
+
+    def test_git_url_accepts_only_https_or_ssh(self):
+        m = load_pakt_module()
+        for ok in (
+            "https://example.test/a/b.git",
+            "ssh://git@example.test/a/b",
+            "git@example.test:a/b.git",
+        ):
+            self.assertTrue(m.looks_like_git_url(ok), ok)
+        for bad in ("http://example.test/a/b.git", "git://example.test/a/b"):
+            self.assertFalse(m.looks_like_git_url(bad), bad)
+        self.root.mkdir(parents=True, exist_ok=True)
+        conf = "use { base }\ngroup base {\n  helix\n}\n"
+        (self.root / "pakt.conf").write_text(conf)
+        p = self.pakt("add", "http://example.test/x/y.git", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.conf(), conf)
+
+    def test_add_resolution_order_and_fallbacks(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n  helix\n}\n")
+        # 1) --path must be a PKGBUILD dir, even for a bare name
+        p = self.pakt("add", "--no-apply", "--path", "no-such-dir", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no PKGBUILD", p.stderr)
+        # 2) path-like arg without PKGBUILD
+        p = self.pakt("add", "--no-apply", "./nope", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no PKGBUILD", p.stderr)
+        # 3) failed fresh clone is cleaned up, config untouched
+        conf = self.conf()
+        p = self.pakt("add", "https://example.test/broken/pkg.git", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.conf(), conf)
+        self.assertFalse((self.root / "remote" / "pkg").exists())
+        # 4) fallback: plain dir with PKGBUILD already in remote/ is used as local
+        d = self.root / "remote" / "cached"
+        d.mkdir(parents=True)
+        (d / "PKGBUILD").write_text("pkgname=cached\npkgver=2.0\npkgrel=1\n")
+        p = self.pakt("add", "--no-apply", "https://example.test/x/cached.git")
+        self.assertIn("not a git checkout", p.stderr)
+        self.assertIn(f"local:{d}", self.conf())
+        # 5) `local:<dir>` token is accepted directly and validated
+        p = self.pakt("add", "--no-apply", "local:" + str(d))
+        self.assertIn("already in group", p.stdout)
+        p = self.pakt("add", "--no-apply", "local:/nope/nope", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no PKGBUILD", p.stderr)
+
+    def test_docs_command_and_help_topic(self):
+        out = self.pakt("docs", "--path").stdout.strip()
+        self.assertTrue(out.endswith("docs/pakt-cheatsheet.html"), out)
+        self.assertTrue(Path(out).is_file(), out)
+        # headless: prints the path instead of spawning a browser
+        self.assertEqual(self.pakt("docs").stdout.strip(), out)
+        self.assertIn("pakt docs [--path]", self.pakt("help", "docs").stdout)
+        self.assertIn("pakt docs [--path]", self.pakt("help", "cheatsheet").stdout)
+        self.assertIn("pakt docs [--path]", self.pakt("docs", "--help").stdout)
+        p = self.pakt("docs", "--nope", check=False)
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_deprecated_install_uninstall_aliases(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n  helix\n}\n")
+        p = self.pakt("install", "--no-apply", "jq")
+        self.assertIn("deprecated", p.stderr)
+        self.assertIn("pakt add", p.stderr)
+        self.assertIn("  jq\n", self.conf())
+        p = self.pakt("uninstall", "--config-only", "jq")
+        self.assertIn("deprecated", p.stderr)
+        self.assertIn("pakt remove", p.stderr)
+        self.assertNotIn("jq", self.conf())
+
+    def test_groups_lists_defined_and_active(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n  helix\n}\ngroup dev {\n  jq\n}\n")
+        out = self.pakt("groups").stdout
+        self.assertIn("* base (1)", out)
+        self.assertIn("dev (1)", out)
+        self.assertIn("pakt groups — list defined groups", self.pakt("help", "groups").stdout)
+
+    # --- robustness fixes ------------------------------------------------
+
+    def test_external_env_forces_c_locale(self):
+        m = load_pakt_module()
+        e = m.c_env()
+        self.assertEqual(e["LC_ALL"], "C")
+        self.assertEqual(e["LANG"], "C")
+
+    def test_local_version_literal_only(self):
+        m = load_pakt_module()
+        d = self.tmp / "lp"
+        d.mkdir()
+        (d / "PKGBUILD").write_text("pkgname=lp\npkgver=1.2\npkgrel=3\n")
+        self.assertEqual(m.local_version(str(d)), "1.2-3")
+        (d / "PKGBUILD").write_text("pkgname=lp\npkgver=$(git describe --long)\n")
+        self.assertIsNone(m.local_version(str(d)))
+        (d / "PKGBUILD").write_text("pkgname=lp\n")
+        self.assertIsNone(m.local_version(str(d)))
+
+    def test_aur_cycle_and_upgrade_plan(self):
+        m = load_pakt_module()
+        with self.assertRaises(RuntimeError):
+            m.install_aur("a", _visiting={"a"})
+        cfg, errors, _ = m.parse_config("use { base }\ngroup base {\n  aur:spotify floorp-bin helix\n}\n")
+        self.assertEqual(errors, [])
+        m.aur_versions = lambda names: {"spotify": "1.2.0-1", "floorp-bin": "2.0-1"}
+        ups = m.aur_upgrade_plan(
+            cfg,
+            {"spotify": "1.1.0-1", "floorp-bin": "10.0-1", "helix": "1-1"},
+            {"helix"},
+        )
+        self.assertEqual(ups, [("spotify", "1.1.0-1", "1.2.0-1")])
+
+    def test_parse_size_and_single_line_group_trailing(self):
+        m = load_pakt_module()
+        self.assertEqual(m.parse_size("105.91 MiB"), int(105.91 * 1024 * 1024))
+        self.assertEqual(m.parse_size("512 B"), 512)
+        _, errors, _ = m.parse_config("use { base }\ngroup base { a } b\n")
+        self.assertTrue(any("trailing tokens" in msg for _, msg in errors), errors)
+
+    def test_search_aur_failure_is_reported(self):
+        m = load_pakt_module()
+        m.aur_rpc = lambda url: None
+        m.installed = dict
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            m.cmd_search(["--aur", "floorp"])
+        self.assertIn("AUR search failed", err.getvalue())
+        self.assertNotIn("no matches", buf.getvalue())
+
+    def test_pin_rejects_bad_version(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        conf = "use { base }\ngroup base {\n  jq\n}\n"
+        (self.root / "pakt.conf").write_text(conf)
+        p = self.pakt("pin", "jq=1.8 1-2", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.conf(), conf)
+
+    def test_fmt_keeps_use_comment_and_alias_hash(self):
+        m = load_pakt_module()
+        src = (
+            "use { base }  # active\n"
+            "group base {\n"
+            "  helix\n"
+            "}\n"
+            "aliases {\n"
+            "  c=echo '#hi'\n"
+            "}\n"
+        )
+        text, errors = m.format_config(src)
+        self.assertEqual(errors, [])
+        self.assertIn("# active", text)
+        self.assertIn("c=echo '#hi'", text)
+        cfg, errors, _ = m.parse_config(text)
+        self.assertEqual(errors, [])
+        self.assertEqual(dict(cfg.aliases)["c"], "echo '#hi'")
+
+    def test_edit_restores_config_on_invalid_edit(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        conf = "use { base }\ngroup base {\n  helix\n}\n"
+        (self.root / "pakt.conf").write_text(conf)
+        ed = self.tmp / "ed.sh"
+        ed.write_text('#!/bin/sh\nprintf "use { nope }\\n" > "$1"\n')
+        ed.chmod(0o755)
+        env = {**self.env, "EDITOR": str(ed)}
+        p = subprocess.run(
+            [str(PAKT), "--root", str(self.root), "edit"],
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.conf(), conf)
+        self.assertFalse((self.root / "pakt.conf.bak").exists())
+
+    def test_uninstall_normalizes_aur_and_pin_specs(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text(
+            "use { base }\ngroup base {\n  aur:spotify helix\n}\n"
+        )
+        (self.state / "installed").write_text("spotify 1.0-1\nhelix 1.0-1\n")
+        (self.state / "explicit").write_text("spotify\nhelix\n")
+        p = self.pakt("remove", "-y", "aur:spotify")
+        self.assertIn("pacman -Rns --noconfirm -- spotify", self.calls())
+        self.assertNotIn("spotify", self.conf())
+        self.assertIn("helix", self.conf())
+        # dry-run + --config-only must not edit config
+        p = self.pakt("remove", "-n", "--config-only", "helix")
+        self.assertIn("config: remove helix", p.stdout)
+        self.assertIn("helix", self.conf())
+
+    def test_list_size_column_and_no_header(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n  helix jq\n}\n")
+        (self.state / "installed").write_text("helix 1.0-1\njq 1.8-1\n")
+        out = self.pakt("list").stdout
+        self.assertIn("SIZE", out)
+        self.assertIn("1.0 MiB", out)
+        out = self.pakt("list", "--no-header").stdout
+        self.assertNotIn("NAME", out)
+        self.assertIn("helix", out)
+        p = self.pakt("list", "--limit", "0", check=False)
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_rollback_drops_state_prev(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n  helix\n}\n")
+        self.pakt("apply", "-y")
+        self.assertTrue((self.root / "state.prev").exists())
+        self.pakt("rollback", "-y")
+        self.assertFalse((self.root / "state.prev").exists())
+        self.assertTrue((self.root / "state").exists())
+        self.assertNotIn("helix", (self.root / "state").read_text())
+
+    def test_repo_plan_info_parses_pacman_si(self):
+        m = load_pakt_module()
+        sample = (
+            "Repository      : extra\n"
+            "Name            : cmake\n"
+            "Version         : 4.5.2-1\n"
+            "Download Size   : 15.50 MiB\n"
+            "Installed Size  : 105.91 MiB\n"
+            "\n"
+        )
+        m.capture = lambda cmd: types.SimpleNamespace(stdout=sample, returncode=0)
+        info = m.repo_plan_info(["cmake"])
+        self.assertEqual(info["cmake"]["repo"], "extra")
+        self.assertEqual(info["cmake"]["version"], "4.5.2-1")
+        self.assertEqual(info["cmake"]["installed"], int(105.91 * 1024 * 1024))
+        buf = io.StringIO()
+        plan = m.Plan()
+        plan.repo = ["cmake"]
+        with contextlib.redirect_stdout(buf):
+            m.print_plan(plan, info)
+        out = buf.getvalue()
+        self.assertIn("extra/cmake 4.5.2-1", out)
+        self.assertIn("installed 105.9 MiB", out)
+
+    def test_search_output_parsing_and_formatting(self):
+        m = load_pakt_module()
+        raw = "core/bash 5.2-1 [installed]\n    The GNU Bourne Again shell\n\nextra/foo 1.0-2\n    Foo tool\n    continued\n"
+        items = m.parse_repo_search(raw)
+        self.assertEqual([i["name"] for i in items], ["bash", "foo"])
+        self.assertTrue(items[0]["installed"])
+        self.assertEqual(items[1]["desc"], "Foo tool continued")
+        self.assertEqual(items[1]["repo"], "extra")
+
+        m.installed = lambda: {"floorp-bin": "12.21.6-1"}
+        res = [
+            {
+                "Name": "floorp-extra",
+                "Version": "1-1",
+                "NumVotes": 1,
+                "Popularity": 0.1,
+                "Description": "wide " * 40,
+            },
+            {
+                "Name": "floorp",
+                "Version": "12.21.6-1",
+                "NumVotes": 27,
+                "Popularity": 0.43,
+                "Description": "browser",
+                "OutOfDate": 1700000000,
+            },
+            {
+                "Name": "floorp-bin",
+                "Version": "12.21.6-1",
+                "NumVotes": 70,
+                "Popularity": 0.5,
+                "Description": "browser",
+            },
+        ]
+        old_cols = os.environ.get("COLUMNS")
+        os.environ["COLUMNS"] = "60"
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                m.print_aur(res, ["floorp"])
+        finally:
+            if old_cols is None:
+                os.environ.pop("COLUMNS", None)
+            else:
+                os.environ["COLUMNS"] = old_cols
+        out = buf.getvalue()
+        lines = out.splitlines()
+        heads = [ln for ln in lines if ln.startswith("aur/")]
+        names = [h.split()[0] for h in heads]
+        self.assertEqual(names[0], "aur/floorp")
+        self.assertIn("aur/floorp-bin", names)
+        self.assertIn("[installed]", out)
+        self.assertIn("[out-of-date]", out)
+        for ln in lines:
+            self.assertLessEqual(len(ln), 60, ln)
 
     def test_completions_help_version(self):
         self.assertIn("complete -F _pakt pakt", self.pakt("completions", "bash").stdout)
