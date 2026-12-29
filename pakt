@@ -226,6 +226,9 @@ def spec(tok):
 
 
 def pkg_name(tok):
+    if looks_like_git_url(tok):
+        d = ROOT / "remote" / remote_name_for_url(tok)
+        return quick_local_name(str(d)) if (d / "PKGBUILD").is_file() else remote_name_for_url(tok)
     return spec(tok)[1]
 
 
@@ -233,14 +236,34 @@ def local_path(tok):
     return tok[6:] if tok.startswith("local:") else None
 
 
+def local_dir(tok):
+    """PKGBUILD directory of a `local:` or git-URL token; None for a plain package."""
+    lp = local_path(tok)
+    if lp is not None:
+        return lp
+    if looks_like_git_url(tok):
+        return str(ROOT / "remote" / remote_name_for_url(tok))
+    return None
+
+
 def token_key(tok):
+    # A git URL and the `local:` clone it resolves to are the same package.
+    if looks_like_git_url(tok):
+        return "local:" + local_dir(tok)
     return tok if local_path(tok) is not None else pkg_name(tok)
+
+
+def same_target(a, b):
+    """Same token, or the git URL and the `local:` clone it resolves to."""
+    return a == b or token_key(a) == token_key(b)
 
 
 def validate_pkg(tok):
     """Return an error message or None."""
     if not tok:
         return "empty package name"
+    if looks_like_git_url(tok):
+        return None
     lp = local_path(tok)
     if lp is not None:
         if not lp:
@@ -723,7 +746,7 @@ def edit_remove(src, targets):
     raw_targets = set(targets)
 
     def match(tok):
-        lp = local_path(tok)
+        lp = local_dir(tok)
         if lp is not None:
             return tok in raw_targets or quick_local_name(lp) in names
         return pkg_name(tok) in names
@@ -1006,10 +1029,23 @@ def fetch_remote(url):
     return "local:" + str(d.resolve())
 
 
+def ensure_remote(tok):
+    """Clone a git-URL token under <root>/remote when it isn't there yet."""
+    if not looks_like_git_url(tok):
+        return
+    d = ROOT / "remote" / remote_name_for_url(tok)
+    if (d / "PKGBUILD").is_file():
+        return
+    try:
+        fetch_remote(tok)
+    except RuntimeError:
+        pass
+
+
 def refresh_remote(tokens):
     """Update pakt-managed remote PKGBUILD clones (`local:` under <root>/remote)."""
     for tok in tokens:
-        lp = local_path(tok)
+        lp = local_dir(tok)
         if lp is None or not is_remote_path(lp):
             continue
         d = Path(os.path.expanduser(lp))
@@ -1051,7 +1087,7 @@ def vercmp(a, b):
 
 
 def tok_base(tok):
-    lp = local_path(tok)
+    lp = local_dir(tok)
     if lp is not None:
         return quick_local_name(lp)
     return pkg_name(tok)
@@ -1095,10 +1131,11 @@ def make_plan(cfg, rebuild_local=False, refresh=False):
     repos = None
     p = Plan()
     for tok in tokens:
+        ensure_remote(tok)
         base = tok_base(tok)
         p.declared.add(base)
-        if local_path(tok) is not None:
-            lv = local_version(local_path(tok))
+        if local_dir(tok) is not None:
+            lv = local_version(local_dir(tok))
             if base not in inst or rebuild_local or (lv is not None and inst.get(base) != lv):
                 p.local.append(tok)
             continue
@@ -1283,13 +1320,19 @@ def is_pkg_file(p: Path):
     return ".pkg.tar." in p.name and not p.name.endswith(".sig")
 
 
+def archive_pkgname(path: Path):
+    """Package name encoded in an archive filename (name-ver-rel-arch.pkg.tar.*)."""
+    m = re.match(r"^(.+)-[^-]+-[^-]+-[^-]+\.pkg\.tar\.", path.name)
+    return m.group(1) if m else None
+
+
 def store_artifact(archive: Path):
     name = None
     p = capture(["pacman", "-Qp", "--print-format", "%n", "--", str(archive)])
     if p.returncode == 0 and p.stdout.strip():
         name = p.stdout.strip()
     else:
-        name = re.sub(r"-[^-]+-[^-]+-[^-]+\.pkg\.tar\..*$", "", archive.name)
+        name = archive_pkgname(archive) or archive.name
     STORE.mkdir(parents=True, exist_ok=True)
     dest = STORE / archive.name
     if archive.resolve() != dest.resolve():
@@ -1299,12 +1342,38 @@ def store_artifact(archive: Path):
         entry = load_state_file(state_file).get(name)
         if entry:
             keep_versions.add(entry[0])
-    for old in STORE.glob(f"{name}-*.pkg.tar.*"):
+    for old in STORE.glob("*.pkg.tar.*"):
         if old.name == archive.name:
+            continue
+        # prefix globbing is not enough: 'ytm-rs-*' also matches 'ytm-rs-bin-*'
+        if archive_pkgname(old) != name:
             continue
         if any(old.name.startswith(f"{name}-{v}-") for v in keep_versions if v):
             continue
         old.unlink()
+
+
+def built_archives(d: Path):
+    """Archives makepkg produced for d's PKGBUILD, never downloaded sources.
+
+    AUR PKGBUILDs sometimes ship a prebuilt upstream package in `source=(...)`.
+    Those land in the build dir as *.pkg.tar.* too; installing one is wrong and
+    can even conflict with the package that was just built.
+    """
+    p = capture(["makepkg", "--packagelist"], cwd=d)
+    if p.returncode == 0:
+        files = []
+        for line in p.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            f = Path(line)
+            if not f.is_absolute():
+                f = d / f
+            if f.is_file() and is_pkg_file(f):
+                files.append(f)
+        return files
+    return [f for f in d.glob("*.pkg.tar.*") if is_pkg_file(f)]
 
 
 def install_archive(path: Path):
@@ -1315,7 +1384,7 @@ def install_archive(path: Path):
 
 
 def dep_base(dep):
-    return re.split(r"[<>=]", dep, 1)[0]
+    return re.split(r"[<>=]", dep, maxsplit=1)[0]
 
 
 def srcinfo_deps(srcinfo: Path):
@@ -1358,7 +1427,7 @@ def install_aur(name, force=False, _visiting=None):
         if missing:
             run_priv(["pacman", "-S", "--needed", "--noconfirm", "--"] + missing)
         run(["makepkg", "-f", "--noconfirm"], cwd=d)
-        files = [f for f in d.glob("*.pkg.tar.*") if is_pkg_file(f)]
+        files = built_archives(d)
         if not files:
             raise RuntimeError(f"no package built for '{name}'")
         for f in files:
@@ -1368,11 +1437,13 @@ def install_aur(name, force=False, _visiting=None):
 
 
 def install_local(tok):
+    if looks_like_git_url(tok):
+        tok = fetch_remote(tok)
     path = Path(os.path.expanduser(local_path(tok)))
     if not (path / "PKGBUILD").exists():
         raise RuntimeError(f"no PKGBUILD in {path}")
     run(["makepkg", "-f", "--noconfirm"], cwd=path)
-    files = [f for f in path.glob("*.pkg.tar.*") if is_pkg_file(f)]
+    files = built_archives(path)
     if not files:
         raise RuntimeError(f"no package built in {path}")
     for f in files:
@@ -1926,7 +1997,7 @@ def resolve_install_tokens(tokens):
     check_aur = []
     missing_index = {}
     for idx, tok in enumerate(tokens):
-        if local_path(tok) is not None:
+        if local_dir(tok) is not None:
             continue
         forced, name, _ver = spec(tok)
         if name in inst:
@@ -1973,10 +2044,11 @@ def plan_selected_tokens(tokens, rebuild_local=False, refresh=False):
     repos = None
     p = Plan()
     for tok in tokens:
+        ensure_remote(tok)
         base = tok_base(tok)
         p.declared.add(base)
-        if local_path(tok) is not None:
-            lv = local_version(local_path(tok))
+        if local_dir(tok) is not None:
+            lv = local_version(local_dir(tok))
             if base not in inst or rebuild_local or (lv is not None and inst.get(base) != lv):
                 p.local.append(tok)
             continue
@@ -2034,7 +2106,10 @@ def resolve_add_arg(raw):
             die(f"no PKGBUILD in {raw[6:]}")
         return "local:" + str(d.resolve())
     if looks_like_git_url(raw):
-        return fetch_remote(raw)
+        # Cloned now, so the PKGBUILD is there and a bad URL fails at once; the config
+        # keeps the URL, which pakt resolves to <root>/remote/<name> itself.
+        fetch_remote(raw)
+        return raw
     is_dir = Path(os.path.expanduser(raw)).is_dir()
     pathlike = raw in (".", "..") or raw.startswith(("./", "../", "/", "~/")) or "/" in raw
     if is_dir and (Path(os.path.expanduser(raw)) / "PKGBUILD").is_file():
@@ -2116,7 +2191,7 @@ def cmd_install(args):
         hits = existing.get(key)
         if hits:
             g, old = hits[0]
-            if spec(old) != spec(t):
+            if spec(old) != spec(t) and not same_target(old, t):
                 die(f"'{key}' already declared in group '{g}' as '{old}'")
             if g in {u for u, _ in cfg.uses}:
                 print(f"already in group '{g}': {t}")
@@ -2135,7 +2210,7 @@ def cmd_install(args):
         persist_install_edits(src, group, to_add)
         installed_now = installed()
         for tok in tokens:
-            if local_path(tok) is not None:
+            if local_dir(tok) is not None:
                 continue
             name = tok_base(tok)
             ver = installed_now.get(name)
@@ -2473,7 +2548,7 @@ def cmd_list(args):
             if base in seen:
                 continue
             seen.add(base)
-            if local_path(tok):
+            if local_dir(tok):
                 src = "local"
             elif tok.startswith("aur:") or base not in repos:
                 src = "aur"
@@ -2900,7 +2975,7 @@ def aur_upgrade_plan(cfg, inst, repos):
     """Installed active AUR packages with a newer version upstream."""
     names = []
     for tok in cfg.active():
-        if local_path(tok) is not None or tok_ver(tok) is not None:
+        if local_dir(tok) is not None or tok_ver(tok) is not None:
             continue
         name = tok_base(tok)
         if name not in inst:

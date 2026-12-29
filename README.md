@@ -20,6 +20,7 @@ group base {
   jq=1.8.1-2          # version pin
   aur:spotify          # force AUR build
   local:~/Projects/ai-apps/pakt
+  https://github.com/you/a-pkgbuild-repo   # git PKGBUILD repo (GitHub/GitLab/any https/ssh)
 }
 
 group dev {
@@ -45,7 +46,9 @@ bashrc {
 
 - `use { ... }` — groups applied by `pakt apply`.
 - `group NAME { ... }` — package tokens: `name`, `aur:name`, `name=version`,
-  `local:<PKGBUILD dir>`. A name not in the sync repos is treated as AUR.
+  `local:<PKGBUILD dir>`, or a git PKGBUILD repo URL (`https://…`, `ssh://…`,
+  `git@host:…`) — cloned/updated at `<root>/remote/<repo>` like `pakt add <url>` does.
+  A name not in the sync repos is treated as AUR.
 - `services { enable|disable|mask|unmask UNIT }` — user units.
 - `aliases { name=value }` and `bashrc { ... }` — raw shell, written to
   `~/.pakt/pakt.bashrc`. Add one line to your own `~/.bashrc`:
@@ -94,8 +97,9 @@ Root defaults to `~/.pakt` (override with `--root DIR` or `PAKT_ROOT`).
 - `remove` deletes declarations and runs `pacman -Rns` only for packages that are
   actually installed.
 - `add <git-url>` (https:// or ssh / git@) clones a public PKGBUILD repo's default branch
-  (`--depth 1`, no branch selection) to `~/.pakt/remote/<name>` and records it
-  as `local:<path>`. `apply` / `upgrade` / repeated `add` run `git pull --ff-only` in that
+  (`--depth 1`, no branch selection) to `~/.pakt/remote/<name>` and records the URL in
+  the config (it resolves to that clone; an older `local:<root>/remote/<name>` line still
+  works and means the same package). `apply` / `upgrade` / repeated `add` run `git pull --ff-only` in that
   clone first, so a new `pkgver-pkgrel` triggers a rebuild. `remove <git-url>` resolves the
   same name. Manage the git remote like any other repo; pakt never force-pushes anything.
 - `add` resolves each argument in a fixed order: `local:<dir>` token → https/ssh git URL

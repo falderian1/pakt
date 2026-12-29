@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import types
 import unittest
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -122,6 +123,10 @@ exit 0
 MOCK_MAKEPKG = r"""#!/usr/bin/env bash
 echo "makepkg $*" >>"$MOCK_STATE/calls"
 name=$(basename "$PWD")
+if [[ ${1:-} == "--packagelist" ]]; then
+  echo "$PWD/$name-1.0-1-x86_64.pkg.tar.zst"
+  exit 0
+fi
 touch "$name-1.0-1-x86_64.pkg.tar.zst"
 echo "makepkg $*"
 """
@@ -386,6 +391,42 @@ class PaktTest(unittest.TestCase):
         self.assertIn("git clone --depth 1 --quiet https://aur.archlinux.org/spotify.git", self.calls())
         self.assertIn("spotify 1.0", (self.state / "installed").read_text())
 
+    def test_build_ignores_downloaded_source_archives(self):
+        # ytm-rs-bin ships a prebuilt upstream package in source=(); it lands in
+        # the build dir as *.pkg.tar.zst and must never be installed as ours.
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n}\n")
+        pkg = self.tmp / "ytm-rs-bin"
+        pkg.mkdir()
+        (pkg / "PKGBUILD").write_text("pkgname=ytm-rs-bin\n")
+        (pkg / "ytm-rs-0.5.1-1-x86_64.pkg.tar.zst").write_bytes(b"upstream")
+        self.pakt("add", "-y", str(pkg))
+        installed = (self.state / "installed").read_text()
+        self.assertIn("ytm-rs-bin 1.0", installed)
+        self.assertNotIn("ytm-rs ", installed)
+        store = [p.name for p in (self.root / "store").glob("*.pkg.tar.*")]
+        self.assertEqual(store, ["ytm-rs-bin-1.0-1-x86_64.pkg.tar.zst"])
+
+    def test_store_keeps_lookalike_package_names(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n}\n")
+        for n in ("ytm-rs-bin", "ytm-rs"):
+            d = self.tmp / n
+            d.mkdir()
+            (d / "PKGBUILD").write_text(f"pkgname={n}\n")
+            self.pakt("add", "-y", str(d))
+        store = {p.name for p in (self.root / "store").glob("*.pkg.tar.*")}
+        self.assertIn("ytm-rs-bin-1.0-1-x86_64.pkg.tar.zst", store)
+        self.assertIn("ytm-rs-1.0-1-x86_64.pkg.tar.zst", store)
+
+    def test_dep_base_is_warning_free(self):
+        m = load_pakt_module()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            self.assertEqual(m.dep_base("foo>=1.2"), "foo")
+            self.assertEqual(m.dep_base("foo<2"), "foo")
+            self.assertEqual(m.dep_base("foo"), "foo")
+
     # --- view commands ----------------------------------------------------
 
     def test_list_and_why(self):
@@ -565,14 +606,15 @@ class PaktTest(unittest.TestCase):
         p = self.pakt("add", "-y", url)
         self.assertIn("remote: cloned remote-pkg", p.stdout)
         c = self.conf()
-        self.assertIn("local:", c)
-        self.assertIn("remote/remote-pkg", c)
+        # the config keeps the URL; pakt resolves it to <root>/remote/<name> itself
+        self.assertIn(url, c)
         self.assertIn(f"git clone --depth 1 --quiet {url}", self.calls())
         self.assertIn("remote-pkg 1.0", (self.state / "installed").read_text())
         # second add refreshes the clone instead of re-cloning
         p = self.pakt("add", "-y", url)
         self.assertIn("remote: updated remote-pkg", p.stdout)
         self.assertIn("already in group 'base'", p.stdout)
+        self.assertEqual(self.conf().count(url), 1)
         # apply/upgrade refresh remote clones
         self.pakt("apply", "-y")
         self.assertIn("git -C", self.calls())
@@ -580,7 +622,28 @@ class PaktTest(unittest.TestCase):
         # remove accepts the URL
         self.pakt("remove", "-y", url)
         self.assertIn("pacman -Rns --noconfirm -- remote-pkg", self.calls())
-        self.assertNotIn("remote/remote-pkg", self.conf())
+        self.assertNotIn("remote-pkg", self.conf())
+
+    def test_config_git_url_token_builds_and_installs(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        url = "https://example.test/my-pkg.git"
+        (self.root / "pakt.conf").write_text(f"use {{ base }}\ngroup base {{\n  {url}\n}}\n")
+        # status plans it (and clones it), apply builds and installs it
+        st = self.pakt("status")
+        self.assertIn("my-pkg", st.stdout)
+        self.pakt("apply", "-y")
+        calls = self.calls()
+        self.assertIn(f"git clone --depth 1 --quiet {url}", calls)
+        self.assertIn("makepkg -f --noconfirm", calls)
+        self.assertIn("pacman -U --noconfirm", calls)
+        self.assertIn("my-pkg 1.0", (self.state / "installed").read_text())
+        # a second apply reuses the clone instead of cloning it again
+        before = self.calls().count(f"git clone --depth 1 --quiet {url}")
+        self.pakt("apply", "-y")
+        self.assertEqual(self.calls().count(f"git clone --depth 1 --quiet {url}"), before)
+        # fmt keeps the URL token as it is
+        self.pakt("fmt")
+        self.assertIn(url, self.conf())
 
     def test_git_url_accepts_only_https_or_ssh(self):
         m = load_pakt_module()
@@ -622,7 +685,7 @@ class PaktTest(unittest.TestCase):
         (d / "PKGBUILD").write_text("pkgname=cached\npkgver=2.0\npkgrel=1\n")
         p = self.pakt("add", "--no-apply", "https://example.test/x/cached.git")
         self.assertIn("not a git checkout", p.stderr)
-        self.assertIn(f"local:{d}", self.conf())
+        self.assertIn("https://example.test/x/cached.git", self.conf())
         # 5) `local:<dir>` token is accepted directly and validated
         p = self.pakt("add", "--no-apply", "local:" + str(d))
         self.assertIn("already in group", p.stdout)
