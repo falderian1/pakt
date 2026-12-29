@@ -1,62 +1,20 @@
-# bash completion for pakt — install: pakt completions bash > ~/.local/share/bash-completion/completions/pakt
-_pakt_comp() {
-  local cur prev cmd i
-  cur="${COMP_WORDS[COMP_CWORD]}"
-  prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmd=""
-  for ((i=1; i<COMP_CWORD; i++)); do
-    case "${COMP_WORDS[i]}" in
-      apply|upgrade|install|uninstall|status|doctor|list|why|clean|rollback|use|search|pin|unpin|export|init|edit|completions|version|help)
-        cmd="${COMP_WORDS[i]}"; break;;
-    esac
-  done
-  if [ -z "$cmd" ]; then
-    COMPREPLY=( $(compgen -W "apply upgrade install uninstall status doctor list why clean rollback use search pin unpin export init edit completions version help" -- "$cur") )
+_pakt() {
+  local cur
+  cur=${COMP_WORDS[COMP_CWORD]}
+  local cmds="apply upgrade install uninstall status doctor clean why list use search pin unpin rollback export init edit completions fmt help version"
+  if ((COMP_CWORD == 1)); then
+    COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
     return
   fi
-  case "$cmd" in
+  case ${COMP_WORDS[1]} in
     use)
-      COMPREPLY=( $(compgen -W "$(pakt __complete groups 2>/dev/null)" -- "$cur") ) ;;
-    install)
-      case "$prev" in
-        -g|--group)
-          COMPREPLY=( $(compgen -W "$(pakt __complete groups 2>/dev/null)" -- "$cur") ) ;;
-        --path)
-          COMPREPLY=( $(compgen -d -- "$cur") ) ;;
-        -*)
-          COMPREPLY=( $(compgen -W "-y --yes --no-apply --path -g --group --curl --curl-check" -- "$cur") ) ;;
-        *)
-          COMPREPLY=( $(compgen -W "$(pakt __complete repo 2>/dev/null)" -- "$cur") \
-            $(compgen -d -- "$cur") ) ;;
-      esac ;;
-    uninstall)
-      case "$prev" in
-        *)
-          if [[ "$cur" == -* ]]; then
-            COMPREPLY=( $(compgen -W "-n --dry-run -y --yes --config-only" -- "$cur") )
-          else
-            COMPREPLY=( $(compgen -W "$(pakt __complete packages 2>/dev/null)" -- "$cur") \
-              $(compgen -d -- "$cur") )
-          fi ;;
-      esac ;;
-    why|pin|unpin)
-      COMPREPLY=( $(compgen -W "$(pakt __complete packages 2>/dev/null)" -- "$cur") ) ;;
-    edit|init)
-      COMPREPLY=( $(compgen -W "-y --yes" -- "$cur") ) ;;
-    apply)
-      COMPREPLY=( $(compgen -W "-n --dry-run -y --yes --prune --rebuild-local --interactive -i" -- "$cur") ) ;;
-    rollback)
-      COMPREPLY=( $(compgen -W "-y --yes" -- "$cur") ) ;;
-    upgrade)
-      COMPREPLY=( $(compgen -W "-n --dry-run -y --yes --check" -- "$cur") ) ;;
-    clean)
-      COMPREPLY=( $(compgen -W "-n --dry-run -y --yes --all --orphans" -- "$cur") ) ;;
-    search)
-      COMPREPLY=( $(compgen -W "--aur --repo --json --install" -- "$cur") ) ;;
-    list)
-      COMPREPLY=( $(compgen -W "--all --repo --aur --local --updates --missing --pinned --sort --reverse --limit --top --filter --grep --tsv --json --no-header --no-summary --versions" -- "$cur") ) ;;
-    help)
-      COMPREPLY=( $(compgen -W "apply upgrade install uninstall status doctor list why clean rollback use search pin unpin export init edit completions version" -- "$cur") ) ;;
+      local groups
+      groups=$(awk '$1=="group"{print $2}' "$HOME/.pakt/pakt.conf" 2>/dev/null)
+      COMPREPLY=($(compgen -W "$groups" -- "$cur"))
+      ;;
+    install|uninstall|why)
+      COMPREPLY=($(compgen -W "$(pacman -Qq 2>/dev/null)" -- "$cur"))
+      ;;
   esac
 }
-complete -F _pakt_comp pakt
+complete -F _pakt pakt

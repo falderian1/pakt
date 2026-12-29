@@ -3,13 +3,13 @@
 pkgname = pakt
 pkgbase = pakt
 xdata = pkgtype=pkg
-pkgver = 0.1.0-1
+pkgver = 0.2.0-1
 pkgdesc = Tiny declarative package-set manager for Arch Linux (pacman stays authoritative)
 url = https://localhost/pakt
-builddate = 1798536724
+builddate = 1798548300
 packager = Unknown Packager
-size = 753986
-arch = x86_64
+size = 71116
+arch = any
 license = MIT
 depend = pacman
-makedepend = cargo
+depend = python

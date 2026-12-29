@@ -1,0 +1,27 @@
+post_install() {
+  local home rc
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+  else
+    home="$HOME"
+  fi
+  [ -n "$home" ] || home="$HOME"
+  rc="$home/.bashrc"
+
+  if [ ! -f "$home/.pakt/pakt.conf" ]; then
+    echo "=> pakt: no config yet — run 'pakt init' (or 'pakt export') first"
+  fi
+  if [ ! -f "$home/.pakt/pakt.bashrc" ]; then
+    echo "=> pakt: ~/.pakt/pakt.bashrc not generated yet — run 'pakt apply'"
+  fi
+  if grep -qxF '. ~/.pakt/pakt.bashrc' "$rc" 2>/dev/null; then
+    echo "=> pakt shell integration already enabled in ~/.bashrc"
+    return 0
+  fi
+  echo "=> pakt shell integration: run"
+  echo "echo '. ~/.pakt/pakt.bashrc' >> ~/.bashrc"
+}
+
+post_upgrade() {
+  post_install
+}

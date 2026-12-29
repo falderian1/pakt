@@ -941,6 +941,176 @@ pub fn edit_pin(src: &str, name: &str, version: Option<&str>) -> Result<(String,
     Ok((out, changed))
 }
 
+
+// ---------------------------------------------------------------------------
+// Formatter
+// ---------------------------------------------------------------------------
+
+/// Canonical `.conf` layout: 2-space indent, single spaces between package
+/// tokens, lines wrapped at 88 columns, `use { ... }` on one line, at most one
+/// blank line in a row. Comments, order, pins and duplicates kept. `bashrc`
+/// blocks are preserved verbatim (shell functions must not be reflowed).
+pub fn format(src: &str) -> Result<String, Vec<ConfigError>> {
+    Config::parse(src)?;
+
+    #[derive(PartialEq)]
+    enum St {
+        Top,
+        Group,
+        Services,
+        Aliases,
+        Bashrc(i32),
+    }
+
+    fn flush(out: &mut Vec<String>, blank: &mut bool) {
+        if *blank && !out.is_empty() {
+            out.push(String::new());
+        }
+        *blank = false;
+    }
+
+    fn wrap_tokens(out: &mut Vec<String>, blank: &mut bool, indent: &str, tokens: &[&str], sep: &str) {
+        let mut line = String::new();
+        for t in tokens {
+            let extra = if line.is_empty() { 0 } else { sep.len() } + t.len();
+            if !line.is_empty() && indent.len() + line.len() + extra > 88 {
+                flush(out, blank);
+                out.push(format!("{indent}{line}"));
+                line = String::new();
+            }
+            if !line.is_empty() {
+                line.push_str(sep);
+            }
+            line.push_str(t);
+        }
+        if !line.is_empty() {
+            flush(out, blank);
+            out.push(format!("{indent}{line}"));
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut blank = false;
+    let mut st = St::Top;
+
+    for raw in src.lines() {
+        let line = raw.trim_end();
+        let t = line.trim();
+        match st {
+            St::Bashrc(depth) => {
+                out.push(line.to_string());
+                let d = (depth + brace_delta(t)).max(0);
+                if t == "}" && d == 0 {
+                    st = St::Top;
+                } else {
+                    st = St::Bashrc(d);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if t.is_empty() {
+            blank = true;
+            continue;
+        }
+        if t.starts_with('#') {
+            flush(&mut out, &mut blank);
+            let indent = if st == St::Top { "" } else { "  " };
+            out.push(format!("{indent}{t}"));
+            continue;
+        }
+        if t == "}" {
+            flush(&mut out, &mut blank);
+            out.push("}".to_string());
+            st = St::Top;
+            continue;
+        }
+        match st {
+            St::Top => {
+                let head = t.split_whitespace().next().unwrap_or("");
+                let inner = t
+                    .strip_prefix(head)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches('{')
+                    .trim_end_matches('}')
+                    .trim();
+                let mut toks: Vec<&str> = Vec::new();
+                if !inner.is_empty() {
+                    toks.extend(inner.split_whitespace());
+                }
+                flush(&mut out, &mut blank);
+                let closed = t.ends_with('}');
+                match head {
+                    "use" => {
+                        let mut l = String::from("use {");
+                        for tk in &toks {
+                            l.push(' ');
+                            l.push_str(tk);
+                        }
+                        l.push_str(" }");
+                        out.push(l);
+                    }
+                    "group" => {
+                        let toks = if closed { &toks[..toks.len().saturating_sub(1)] } else { &toks[..] };
+                        if closed {
+                            out.push(format!("group {} {{ }}", toks.join(" ")));
+                        } else {
+                            out.push(format!("group {} {{", toks.join(" ")));
+                            st = St::Group;
+                        }
+                    }
+                    "services" | "aliases" | "bashrc" => {
+                        let toks = if closed { &toks[..toks.len().saturating_sub(1)] } else { &toks[..] };
+                        if closed && toks.is_empty() {
+                            out.push(format!("{head} {{ }}"));
+                        } else {
+                            out.push(format!("{head} {{"));
+                            st = match head {
+                                "services" => St::Services,
+                                "aliases" => St::Aliases,
+                                _ => {
+                                    let d = 1 + toks.iter().map(|x| brace_delta(x)).sum::<i32>();
+                                    if d <= 0 {
+                                        st = St::Top;
+                                    } else {
+                                        st = St::Bashrc(d);
+                                    }
+                                    continue;
+                                }
+                            };
+                            if !toks.is_empty() {
+                                let sep = if head == "aliases" { " " } else { " " };
+                                wrap_tokens(&mut out, &mut blank, "  ", toks, sep);
+                            }
+                        }
+                    }
+                    _ => out.push(t.to_string()),
+                }
+            }
+            St::Group => {
+                let toks: Vec<&str> = t.split_whitespace().collect();
+                wrap_tokens(&mut out, &mut blank, "  ", &toks, " ");
+            }
+            St::Services => {
+                let toks: Vec<&str> = t.split_whitespace().collect();
+                wrap_tokens(&mut out, &mut blank, "  ", &toks, " ");
+            }
+            St::Aliases => {
+                flush(&mut out, &mut blank);
+                out.push(format!("  {}", t.split_whitespace().collect::<Vec<_>>().join(" ")));
+            }
+            St::Bashrc(_) => unreachable!(),
+        }
+    }
+    while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+        out.pop();
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    Ok(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -68,6 +68,8 @@ usage: pakt [--root DIR] <command> [options]
   init                                write a starter pakt.conf
   edit [-y|--yes]                     edit pakt.conf in $EDITOR, validate, offer apply
   completions bash                    print bash completion script
+  fmt [FILE]                          canonicalize pakt.conf (stdin or FILE → stdout)
+  lsp                                 language server on stdio (editor completion)
   help <command>                      show help for one command
   version | help
 
@@ -163,6 +165,12 @@ usage: pakt edit [-y|--yes]
         "completions" => "\
 pakt completions — print bash completion script
 usage: pakt completions bash",
+        "fmt" => "\
+pakt fmt — canonicalize pakt.conf (comments and order preserved)
+usage: pakt fmt [FILE]        (reads stdin when FILE is omitted or '-')
+  writes to stdout; exits non-zero on invalid config",
+        "lsp" => "\
+pakt lsp — language server on stdio for pakt.conf (use and group completions)",
         "version" => "\
 pakt version — print the pakt version
 usage: pakt version",
@@ -259,8 +267,28 @@ fn real_main() -> Res<()> {
         "unpin" => cmd_unpin(&root, rest),
         "rollback" => cmd_rollback(&root, rest),
         "completions" => cmd_completions(rest),
+        "fmt" => cmd_fmt(rest),
+        "lsp" => lsp::serve(&root),
         "__complete" => complete::complete(&root, rest.first().map(String::as_str).unwrap_or("")),
         other => Err(format!("unknown command '{other}' (try: pakt help)")),
+    }
+}
+
+fn cmd_fmt(rest: &[String]) -> Res<()> {
+    let input = match rest.first().map(String::as_str) {
+        Some("-") | None => {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
+            s
+        }
+        Some(path) => fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?,
+    };
+    match config::format(&input) {
+        Ok(out) => {
+            print!("{out}");
+            Ok(())
+        }
+        Err(errs) => Err(errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")),
     }
 }
 

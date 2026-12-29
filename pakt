@@ -1,0 +1,2156 @@
+#!/usr/bin/env python3
+"""pakt — declarative package sets for Arch Linux. pacman stays authoritative.
+
+Config: ~/.pakt/pakt.conf (brace DSL, no quotes):
+
+    use { base kde }
+    group base {
+      jq nano linux
+    }
+    services { enable pipewire.socket }
+    aliases { ll=ls -l }
+    bashrc {
+      comfy-run() { ... }
+    }
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+PAKT_VERSION = "0.2.0"
+ROOT = Path(os.environ.get("PAKT_ROOT") or (Path.home() / ".pakt"))
+CONF = ROOT / "pakt.conf"
+STATE = ROOT / "state"
+STATE_PREV = ROOT / "state.prev"
+STORE = ROOT / "store"
+BUILD = ROOT / "build"
+SHELL_SH = ROOT / "pakt.bashrc"
+PACMAN_CACHE = Path(os.environ.get("PAKT_PACMAN_CACHE", "/var/cache/pacman/pkg"))
+
+
+def die(msg):
+    print(f"pakt: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def warn(msg):
+    print(f"pakt: {msg}", file=sys.stderr)
+
+
+def is_root():
+    return os.geteuid() == 0
+
+
+def priv_prefix():
+    if is_root():
+        return []
+    override = os.environ.get("PAKT_SUDO", "").strip()
+    if override:
+        return override.split()
+    for prog in ("sudo", "doas"):
+        if shutil.which(prog):
+            return [prog]
+    return ["sudo"]
+
+
+def run(cmd, check=True, quiet=False, capture=False):
+    if capture:
+        p = subprocess.run(cmd, text=True, capture_output=True)
+        if check and p.returncode != 0:
+            raise RuntimeError(f"{' '.join(cmd)} failed: {p.stderr.strip()}")
+        return p.stdout
+    if quiet:
+        p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if check and p.returncode != 0:
+            raise RuntimeError(f"{' '.join(cmd)} failed: {p.stderr.strip()}")
+        return ""
+    p = subprocess.run(cmd)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed (exit {p.returncode})")
+    return ""
+
+
+def out(cmd, env=None):
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    p = subprocess.run(cmd, text=True, capture_output=True, env=e)
+    return p.stdout
+
+
+def run_priv(cmd, quiet=True):
+    return run(priv_prefix() + cmd, quiet=quiet)
+
+
+def confirm(question, assume_yes=False):
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    try:
+        a = input(f"{question} [y/N] ")
+    except EOFError:
+        return False
+    return a.strip().lower() in ("y", "yes")
+
+
+# ---------------------------------------------------------------------------
+# Config: parser
+# ---------------------------------------------------------------------------
+
+
+class ConfigError(Exception):
+    pass
+
+
+def tokenize(code):
+    toks, cur = [], ""
+    for ch in code:
+        if ch in "{}":
+            if cur:
+                toks.append(cur)
+                cur = ""
+            toks.append(ch)
+        elif ch.isspace():
+            if cur:
+                toks.append(cur)
+                cur = ""
+        else:
+            cur += ch
+    if cur:
+        toks.append(cur)
+    return toks
+
+
+def strip_comment(line):
+    i = line.find("#")
+    return line if i < 0 else line[:i]
+
+
+def leading_ws(s):
+    return s[: len(s) - len(s.lstrip())]
+
+
+def valid_name(s, allow_dash=True):
+    return (
+        bool(s)
+        and not s.startswith("-")
+        and all(c.isascii() and (c.isalnum() or c == "_" or (allow_dash and c == "-")) for c in s)
+    )
+
+
+def split_aur(tok):
+    if tok.startswith("aur:"):
+        return True, tok[4:]
+    return False, tok
+
+
+def spec(tok):
+    forced, rest = split_aur(tok)
+    if "=" in rest:
+        name, ver = rest.split("=", 1)
+        return forced, name, ver
+    return forced, rest, None
+
+
+def pkg_name(tok):
+    return spec(tok)[1]
+
+
+def local_path(tok):
+    return tok[6:] if tok.startswith("local:") else None
+
+
+def token_key(tok):
+    return tok if local_path(tok) is not None else pkg_name(tok)
+
+
+def validate_pkg(tok):
+    """Return an error message or None."""
+    if not tok:
+        return "empty package name"
+    lp = local_path(tok)
+    if lp is not None:
+        if not lp:
+            return "missing path after 'local:'"
+        if lp.startswith("-"):
+            return f"invalid local package '{tok}'"
+        if not all(c.isascii() and (c.isalnum() or c in "/~._+-") for c in lp):
+            return f"invalid local package path '{lp}': bad character"
+        return None
+    forced, rest = split_aur(tok)
+    if not rest:
+        return "missing package name after 'aur:'"
+    if rest.count("=") > 1:
+        return f"invalid package '{tok}': more than one '='"
+    _, name, ver = spec(tok)
+    if not name:
+        return f"invalid package '{tok}': missing package name"
+    if ":" in name:
+        return f"invalid package '{tok}': ':' only allowed as a leading 'aur:' prefix"
+    if name.startswith("-") or name.startswith("."):
+        return f"invalid package '{tok}'"
+    if not all(c.isascii() and (c.isalnum() or c in "@._+-") for c in name):
+        return f"invalid package '{tok}': bad character in name"
+    if ver is not None:
+        if not ver:
+            return f"invalid package '{tok}': empty version after '='"
+        if not all(c.isascii() and (c.isalnum() or c in "@._+-:~") for c in ver):
+            return f"invalid package '{tok}': bad character in version"
+    return None
+
+
+def brace_delta(line):
+    d = 0
+    sq = dq = esc = False
+    word_start = True
+    for ch in line:
+        if esc:
+            esc = False
+            word_start = False
+            continue
+        if sq:
+            if ch == "'":
+                sq = False
+            word_start = False
+            continue
+        if dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                dq = False
+            word_start = False
+            continue
+        if ch == "\\":
+            esc = True
+            word_start = False
+            continue
+        if ch == "#" and word_start:
+            break
+        if ch == "'":
+            sq = True
+        elif ch == '"':
+            dq = True
+        elif ch == "{":
+            d += 1
+        elif ch == "}":
+            d -= 1
+        word_start = ch.isspace() or ch in ";|&(){}"
+    return d
+
+
+def parse_alias_line(line):
+    if "=" not in line:
+        raise ConfigError("expected alias NAME=VALUE")
+    name, value = line.split("=", 1)
+    name, value = name.strip(), value.strip()
+    if not name or name.startswith("-") or not all(c.isascii() and (c.isalnum() or c in "_-.") for c in name):
+        raise ConfigError(f"invalid alias name '{name}'")
+    if not value:
+        raise ConfigError(f"alias '{name}' has an empty value")
+    return name, value
+
+
+SERVICE_ACTIONS = ("enable", "disable", "mask", "unmask")
+
+
+def valid_unit(u):
+    return bool(u) and not u.startswith("-") and all(c.isascii() and (c.isalnum() or c in "@_.:-") for c in u)
+
+
+class Config:
+    def __init__(self):
+        self.uses = []  # [(name, line)]
+        self.groups = {}  # name -> [tokens]
+        self.group_lines = {}
+        self.services = []  # [(action, unit)]
+        self.aliases = []  # [(name, value)]
+        self.bashrc = []
+        self.warnings = []
+
+    def group(self, name):
+        return self.groups.get(name, [])
+
+    def active(self):
+        seen = set()
+        out_toks = []
+        for u, _ in self.uses:
+            for tok in self.groups.get(u, []):
+                key = token_key(tok)
+                if key not in seen:
+                    seen.add(key)
+                    out_toks.append(tok)
+        return out_toks
+
+
+def parse_config(src):
+    errors = []
+    warnings = []
+    cfg = Config()
+    st = "top"
+    open_line = 0
+    cur_group = None
+    bashrc_depth = 0
+
+    def add_use(name, line):
+        if not valid_name(name, True):
+            errors.append((line, f"invalid group name '{name}'"))
+        elif any(g == name for g, _ in cfg.uses):
+            errors.append((line, f"group '{name}' listed twice in use"))
+        else:
+            cfg.uses.append((name, line))
+
+    def add_pkg(tok, line, group):
+        msg = validate_pkg(tok)
+        if msg:
+            errors.append((line, msg))
+        elif tok in cfg.groups[group]:
+            warnings.append((line, f"duplicate package '{tok}' in group '{group}'"))
+        else:
+            cfg.groups[group].append(tok)
+
+    for i, raw in enumerate(src.splitlines(), 1):
+        if st == "aliases":
+            t = raw.strip()
+            if not t or t.startswith("#"):
+                continue
+            if t == "}":
+                st = "top"
+                continue
+            try:
+                name, value = parse_alias_line(t)
+            except ConfigError as e:
+                errors.append((i, str(e)))
+                continue
+            old = next((v for n, v in cfg.aliases if n == name), None)
+            if old is not None:
+                warnings.append((i, f"alias '{name}' redefined (was '{old}')"))
+                cfg.aliases = [(n, v) for n, v in cfg.aliases if n != name]
+            cfg.aliases.append((name, value))
+            continue
+        if st == "bashrc":
+            if raw.strip() == "}" and bashrc_depth == 0:
+                st = "top"
+                continue
+            cfg.bashrc.append(raw.rstrip())
+            bashrc_depth = max(0, bashrc_depth + brace_delta(raw.strip()))
+            continue
+
+        code = strip_comment(raw)
+        toks = tokenize(code)
+        if not toks:
+            continue
+
+        if st == "services":
+            if toks == ["}"]:
+                st = "top"
+                continue
+            parts = toks
+            if len(parts) != 2:
+                errors.append((i, "expected 'enable|disable|mask|unmask UNIT'"))
+                continue
+            act, unit = parts
+            if act not in SERVICE_ACTIONS:
+                errors.append((i, f"unknown service action '{act}' (expected enable|disable|mask|unmask)"))
+            elif not valid_unit(unit):
+                errors.append((i, f"invalid service unit '{unit}'"))
+            else:
+                cfg.services.append((act, unit))
+            continue
+
+        if st == "use":
+            for t in toks:
+                if t == "}":
+                    st = "top"
+                    if toks.index(t) != len(toks) - 1:
+                        errors.append((i, "trailing tokens after '}'"))
+                    break
+                add_use(t, i)
+            continue
+
+        if st == "group":
+            for j, t in enumerate(toks):
+                if t == "}":
+                    st = "top"
+                    cur_group = None
+                    if j != len(toks) - 1:
+                        errors.append((i, "trailing tokens after '}'"))
+                    break
+                add_pkg(t, i, cur_group)
+            continue
+
+        # top level
+        kw = toks[0]
+        k = 1
+        if kw == "use":
+            if k >= len(toks) or toks[k] != "{":
+                errors.append((i, "expected '{' after 'use'"))
+                continue
+            st = "use"
+            open_line = i
+            for t in toks[k + 1 :]:
+                if t == "}":
+                    st = "top"
+                    if toks[-1] != "}":
+                        errors.append((i, "trailing tokens after '}'"))
+                    break
+                add_use(t, i)
+        elif kw == "group":
+            if k + 1 >= len(toks) or toks[k + 1] != "{":
+                errors.append((i, "expected 'group NAME {'"))
+                continue
+            name = toks[k]
+            if not valid_name(name, True):
+                errors.append((i, f"invalid group name '{name}'"))
+                continue
+            if name in cfg.groups:
+                errors.append((i, f"duplicate group '{name}'"))
+                continue
+            cfg.groups[name] = []
+            open_line = i
+            rest = toks[k + 2 :]
+            if "}" in rest:
+                for t in rest:
+                    if t == "}":
+                        break
+                    add_pkg(t, i, name)
+            else:
+                st = "group"
+                cur_group = name
+                for t in rest:
+                    add_pkg(t, i, name)
+        elif kw in ("services", "aliases", "bashrc"):
+            if k >= len(toks) or toks[k] != "{":
+                errors.append((i, f"expected '{{' after '{kw}'"))
+                continue
+            rest = toks[k + 1 :]
+            open_line = i
+            if rest:
+                if rest == ["}"]:
+                    continue
+                errors.append((i, f"'{kw}' block must start on its own line"))
+                continue
+            st = kw
+        else:
+            errors.append((i, f"unknown keyword '{kw}' (expected 'use', 'group', 'services', 'aliases' or 'bashrc')"))
+
+    if st == "use":
+        errors.append((open_line, "unbalanced '{': 'use' block is never closed"))
+    elif st == "group":
+        errors.append((open_line, "unbalanced '{': group block is never closed"))
+    elif st == "services":
+        errors.append((open_line, "unbalanced '{': 'services' block is never closed"))
+    elif st == "aliases":
+        errors.append((open_line, "unbalanced '{': 'aliases' block is never closed"))
+    elif st == "bashrc":
+        errors.append((open_line, "unbalanced '{': 'bashrc' block is never closed"))
+
+    for u, line in cfg.uses:
+        if u not in cfg.groups:
+            defined = ", ".join(cfg.groups)
+            errors.append((line, f"unknown group '{u}' in use (defined: {defined})"))
+    for g, pkgs in cfg.groups.items():
+        if not pkgs:
+            warnings.append((0, f"group '{g}' is empty"))
+
+    # conflicting declarations across active groups
+    seen = {}
+    for u, _ in cfg.uses:
+        for tok in cfg.groups.get(u, []):
+            msg = validate_pkg(tok)
+            if msg:
+                continue
+            key = token_key(tok)
+            if key in seen and seen[key] != tok:
+                errors.append((0, f"'{key}' declared twice with different specs ('{seen[key]}' and '{tok}')"))
+            seen[key] = tok
+
+    cfg.warnings = list(dict.fromkeys(warnings))
+    return cfg, errors, warnings
+
+
+def load_config():
+    if not CONF.exists():
+        die(f"cannot read {CONF} — create it with your groups and a 'use {{ ... }}' line (or run 'pakt init')")
+    try:
+        text = CONF.read_text()
+    except OSError as e:
+        die(f"cannot read {CONF}: {e}")
+    cfg, errors, _ = parse_config(text)
+    if errors:
+        for line, msg in errors:
+            print(f"line {line}: {msg}" if line else msg, file=sys.stderr)
+        die(f"invalid config: {CONF}")
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Config: in-place editors (line based, keeps comments and layout)
+# ---------------------------------------------------------------------------
+
+
+def edit_use(src, groups):
+    lines = src.splitlines()
+    start = end = None
+    for i, l in enumerate(lines):
+        t = tokenize(strip_comment(l))
+        if t and t[0] == "use":
+            start = i
+            found = "}" in t
+            j = i
+            while not found and j + 1 < len(lines):
+                j += 1
+                found = "}" in tokenize(strip_comment(lines[j]))
+            end = j
+            break
+    new_stmt = f"use {{ {' '.join(groups)} }}"
+    if start is not None:
+        indent = leading_ws(lines[start])
+        repl = []
+        stmt = f"{indent}{new_stmt}"
+        if "#" in lines[start]:
+            stmt += "  " + lines[start][lines[start].find("#") :].rstrip()
+        repl.append(stmt)
+        for l in lines[start + 1 : end + 1]:
+            if "#" in l:
+                c = l[l.find("#") :].rstrip()
+                if c:
+                    repl.append(f"{indent}{c}")
+        lines[start : end + 1] = repl
+    else:
+        lines.insert(0, new_stmt)
+    return "\n".join(lines) + "\n"
+
+
+def find_group_header(lines, group):
+    for i, l in enumerate(lines):
+        t = tokenize(strip_comment(l))
+        if len(t) >= 3 and t[0] == "group" and t[1] == group and t[2] == "{":
+            return i
+    return None
+
+
+def edit_add(src, group, new_pkgs):
+    if not valid_name(group, True):
+        return src, 0
+    cfg, errors, _ = parse_config(src)
+    if errors:
+        raise ConfigError("; ".join(f"line {l}: {m}" if l else m for l, m in errors))
+    existing = {token_key(p) for p in cfg.group(group)}
+    add = []
+    for p in new_pkgs:
+        if validate_pkg(p) is None and token_key(p) not in existing:
+            add.append(p)
+            existing.add(token_key(p))
+    if not add:
+        return src, 0
+    lines = src.splitlines()
+    header = find_group_header(lines, group)
+    if header is None:
+        body = "\n".join(f"  {p}" for p in add)
+        out = src.rstrip() + f"\n\ngroup {group} {{\n{body}\n}}\n"
+        return out, len(add)
+    htoks = tokenize(strip_comment(lines[header]))
+    if "}" in htoks:
+        indent = leading_ws(lines[header])
+        close = htoks.index("}")
+        items = [t for t in htoks[3:close] if t not in "{}"] + add
+        block = [f"{indent}group {group} {{"] + [f"{indent}  {t}" for t in items] + [f"{indent}}}"]
+        lines[header : header + 1] = block
+    else:
+        close_line = None
+        for i in range(header + 1, len(lines)):
+            if tokenize(strip_comment(lines[i]))[:1] == ["}"]:
+                close_line = i
+                break
+        if close_line is None:
+            raise ConfigError(f"group '{group}' has no closing '}}'")
+        foot = leading_ws(lines[close_line])
+        new_lines = [f"{foot}  {p}" for p in add]
+        lines[close_line:close_line] = new_lines
+    return "\n".join(lines) + "\n", len(add)
+
+
+def _rewrite_groups(src, transform):
+    """Iterate over lines; transform tokens inside group blocks only.
+
+    transform(tok) -> new token or None (drop). Returns (text, changed_count).
+    """
+    out = []
+    changed_total = 0
+    in_group = False
+    in_block = False
+    for line in src.splitlines():
+        if in_block:
+            out.append(line)
+            if line.strip() == "}":
+                in_block = False
+            continue
+        if "#" in line:
+            code, comment = line[: line.find("#")], line[line.find("#") :]
+        else:
+            code, comment = line, None
+        toks = tokenize(code)
+        if not toks:
+            out.append(line)
+            continue
+        first = toks[0]
+        if not in_group and first in ("services", "aliases", "bashrc"):
+            out.append(line)
+            if "}" not in toks:
+                in_block = True
+            continue
+        is_use = not in_group and first == "use"
+        is_header = not in_group and first == "group"
+        is_close = in_group and first == "}"
+        if is_use or is_close:
+            out.append(line)
+            if is_close:
+                in_group = False
+            continue
+        single = is_header and "}" in toks
+        ws = leading_ws(line)
+        start_idx = 3 if is_header else 0
+        kept = []
+        line_changed = False
+        for idx, t in enumerate(toks):
+            if idx < start_idx or t in "{}":
+                kept.append(t)
+                continue
+            nt = transform(t)
+            if nt is None:
+                line_changed = True
+                changed_total += 1
+                continue
+            if nt != t:
+                line_changed = True
+                changed_total += 1
+            kept.append(nt)
+        if not line_changed:
+            out.append(line)
+        else:
+            s = ws + " ".join(kept)
+            if comment:
+                s += " " + comment
+            if not is_header and not (kept and kept[0] == "group"):
+                out.append(s if kept else "")
+            else:
+                out.append(s)
+        if is_header:
+            in_group = not single
+    return "\n".join(out) + "\n", changed_total
+
+
+def edit_remove(src, targets):
+    names = {pkg_name(t) for t in targets}
+    raw_targets = set(targets)
+
+    def match(tok):
+        lp = local_path(tok)
+        if lp is not None:
+            return tok in raw_targets or quick_local_name(lp) in names
+        return pkg_name(tok) in names
+
+    def transform(tok):
+        return None if match(tok) else tok
+
+    new, n = _rewrite_groups(src, transform)
+    if n == 0:
+        return None, 0
+    return new, n
+
+
+def edit_pin(src, name, version):
+    def transform(tok):
+        forced, base, _ = spec(tok)
+        if base != name:
+            return tok
+        prefix = "aur:" if forced and not name.startswith("aur:") else ""
+        if version:
+            return f"{prefix}{name}={version}"
+        return f"{prefix}{name}"
+
+    return _rewrite_groups(src, transform)
+
+
+def write_conf(text):
+    tmp = CONF.with_name(CONF.name + f".tmp.{os.getpid()}")
+    tmp.write_text(text)
+    tmp.replace(CONF)
+
+
+# ---------------------------------------------------------------------------
+# Shell extras: aliases + bashrc → ~/.pakt/pakt.bashrc
+# ---------------------------------------------------------------------------
+
+
+def shell_quote(v):
+    return "'" + v.replace("'", "'\\''") + "'"
+
+
+def render_shell(cfg):
+    parts = ["# generated by pakt — do not edit; add this to ~/.bashrc:\n", "#   . ~/.pakt/pakt.bashrc\n"]
+    for name, value in cfg.aliases:
+        parts.append(f"alias {name}={shell_quote(value)}\n")
+    if cfg.aliases and cfg.bashrc:
+        parts.append("\n")
+    for line in cfg.bashrc:
+        parts.append(shell_line(line) + "\n")
+    return "".join(parts)
+
+
+BARE_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=[^\s;|&]*$")
+
+
+def shell_line(line):
+    """A bare `K=V` line is useless unexported: emit `export K=V`."""
+    t = line.strip()
+    if BARE_ASSIGN.match(t):
+        return "export " + t
+    return line
+
+
+def bashrc_imports():
+    """True if ~/.bashrc already sources pakt.bashrc."""
+    try:
+        text = (Path.home() / ".bashrc").read_text()
+    except OSError:
+        return False
+    return "pakt.bashrc" in text
+
+
+def shell_hint():
+    return f"add this line to ~/.bashrc:  . {SHELL_SH}"
+
+
+def shell_pending(cfg):
+    if not cfg.aliases and not cfg.bashrc:
+        return False
+    want = render_shell(cfg)
+    try:
+        cur = SHELL_SH.read_text()
+    except OSError:
+        cur = ""
+    return cur != want
+
+
+def shell_apply(cfg):
+    want = render_shell(cfg)
+    try:
+        cur = SHELL_SH.read_text()
+    except OSError:
+        cur = ""
+    if cur == want:
+        return
+    SHELL_SH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SHELL_SH.with_name(SHELL_SH.name + f".tmp.{os.getpid()}")
+    tmp.write_text(want)
+    tmp.replace(SHELL_SH)
+
+
+# ---------------------------------------------------------------------------
+# Pacman / system helpers
+# ---------------------------------------------------------------------------
+
+
+def installed():
+    res = {}
+    for line in out(["pacman", "-Q"]).splitlines():
+        if " " in line:
+            n, v = line.split(" ", 1)
+            res[n] = v.strip()
+    return res
+
+
+def explicit():
+    return {l.strip() for l in out(["pacman", "-Qqe"]).splitlines() if l.strip()}
+
+
+def repo_names():
+    return {l.strip() for l in out(["pacman", "-Slq"]).splitlines() if l.strip()}
+
+
+def orphans():
+    p = subprocess.run(["pacman", "-Qdtq"], text=True, capture_output=True)
+    return [l.strip() for l in p.stdout.splitlines() if l.strip()]
+
+
+def quick_local_name(path):
+    """Package name for local:<dir>: PKGBUILD pkgname if readable, else dir basename."""
+    p = Path(os.path.expanduser(path))
+    try:
+        text = (p / "PKGBUILD").read_text()
+        m = re.search(r"^\s*pkgname=([^\s#]+)", text, re.M)
+        if m:
+            return m.group(1).strip("'\"")
+    except OSError:
+        pass
+    return p.name
+
+
+def tok_base(tok):
+    lp = local_path(tok)
+    if lp is not None:
+        return quick_local_name(lp)
+    return pkg_name(tok)
+
+
+def tok_ver(tok):
+    return spec(tok)[2]
+
+
+def find_archive(name, ver):
+    dirs = [STORE, PACMAN_CACHE]
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob(f"{name}-{ver}-*.pkg.tar.*")):
+            if f.name.endswith(".sig"):
+                continue
+            return f
+    return None
+
+
+class Plan:
+    def __init__(self):
+        self.repo = []
+        self.aur = []
+        self.local = []
+        self.pinned = []
+        self.pinned_nosrc = []
+        self.extra = []
+        self.declared = set()
+
+    def empty(self):
+        return not (self.repo or self.aur or self.local or self.pinned or self.pinned_nosrc)
+
+
+def make_plan(cfg, rebuild_local=False):
+    inst = installed()
+    repos = None
+    p = Plan()
+    for tok in cfg.active():
+        base = tok_base(tok)
+        p.declared.add(base)
+        if local_path(tok) is not None:
+            if base not in inst or rebuild_local:
+                p.local.append(tok)
+            continue
+        ver = tok_ver(tok)
+        if ver is not None:
+            if inst.get(base) != ver:
+                arch = find_archive(base, ver)
+                if arch:
+                    p.pinned.append((base, ver, arch))
+                else:
+                    p.pinned_nosrc.append((base, ver))
+            continue
+        if base in inst:
+            continue
+        if tok.startswith("aur:"):
+            p.aur.append(base)
+        else:
+            if repos is None:
+                repos = repo_names()
+            if base in repos:
+                p.repo.append(base)
+            else:
+                p.aur.append(base)
+    p.extra = sorted(n for n in explicit() if n not in p.declared)
+    return p
+
+
+def print_plan(p):
+    if p.repo:
+        print("install (repo):", " ".join(p.repo))
+    if p.aur:
+        print("install (AUR): ", " ".join(p.aur))
+    if p.local:
+        print("install (local):")
+        for t in p.local:
+            print(" ", t)
+    if p.pinned:
+        print("install (pinned):")
+        for n, v, _ in p.pinned:
+            print(f"  {n}={v}")
+    if p.pinned_nosrc:
+        print("pinned, no cached archive (download manually):", " ".join(f"{n}={v}" for n, v in p.pinned_nosrc))
+    if p.extra:
+        print("extra (explicit, not declared):", " ".join(p.extra))
+
+
+def services_pending(cfg):
+    pend = []
+    for act, unit in cfg.services:
+        state = out(["systemctl", "--user", "is-enabled", unit]).strip()
+        if act == "enable" and state != "enabled":
+            pend.append((act, unit))
+        elif act == "disable" and state != "disabled":
+            pend.append((act, unit))
+        elif act == "mask" and state != "masked":
+            pend.append((act, unit))
+        elif act == "unmask" and state == "masked":
+            pend.append((act, unit))
+    return pend
+
+
+def apply_services(cfg):
+    for act, unit in services_pending(cfg):
+        run(["systemctl", "--user", act, unit])
+
+
+# ---------------------------------------------------------------------------
+# State / rollback
+# ---------------------------------------------------------------------------
+
+
+def capture_state():
+    exp = explicit()
+    lines = []
+    for n, v in sorted(installed().items()):
+        lines.append(f"{n}\t{v}\t{'E' if n in exp else 'D'}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def save_state():
+    text = capture_state()
+    tmp = STATE.with_name(STATE.name + f".tmp.{os.getpid()}")
+    tmp.write_text(text)
+    tmp.replace(STATE)
+
+
+def snapshot_state():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    if STATE.exists():
+        shutil.copyfile(STATE, STATE_PREV)
+    else:
+        tmp = STATE_PREV.with_name(STATE_PREV.name + f".tmp.{os.getpid()}")
+        tmp.write_text(capture_state())
+        tmp.replace(STATE_PREV)
+
+
+def load_state_file(path):
+    pkgs = {}
+    if not path.exists():
+        return pkgs
+    for line in path.read_text().splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name, ver = parts[0], parts[1]
+        exp = (parts[2] if len(parts) > 2 else "E") == "E"
+        pkgs[name] = (ver, exp)
+    return pkgs
+
+
+# ---------------------------------------------------------------------------
+# Build + install
+# ---------------------------------------------------------------------------
+
+
+def is_pkg_file(p: Path):
+    return ".pkg.tar." in p.name and not p.name.endswith(".sig")
+
+
+def store_artifact(archive: Path):
+    name = None
+    p = subprocess.run(["pacman", "-Qp", "--print-format", "%n", "--", str(archive)], text=True, capture_output=True)
+    if p.returncode == 0 and p.stdout.strip():
+        name = p.stdout.strip()
+    else:
+        name = re.sub(r"-[^-]+-[^-]+-[^-]+\.pkg\.tar\..*$", "", archive.name)
+    STORE.mkdir(parents=True, exist_ok=True)
+    dest = STORE / archive.name
+    shutil.copyfile(archive, dest)
+    for old in STORE.glob(f"{name}-*.pkg.tar.*"):
+        if old.name != archive.name:
+            old.unlink()
+
+
+def install_archive(path: Path):
+    if not is_pkg_file(path):
+        raise RuntimeError(f"not a package archive: {path}")
+    store_artifact(path)
+    run_priv(["pacman", "-U", "--noconfirm", "--", str(path)])
+
+
+def dep_base(dep):
+    return re.split(r"[<>=]", dep, 1)[0]
+
+
+def srcinfo_deps(srcinfo: Path):
+    deps = []
+    if not srcinfo.exists():
+        return deps
+    for line in srcinfo.read_text().splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() in ("depends", "makedepends"):
+            deps.append(v.strip())
+    return deps
+
+
+def install_aur(name):
+    if name in installed():
+        return
+    BUILD.mkdir(parents=True, exist_ok=True)
+    d = BUILD / name
+    if d.exists():
+        shutil.rmtree(d)
+    run(["git", "clone", "--depth", "1", "--quiet", f"https://aur.archlinux.org/{name}.git", str(d)])
+    missing = []
+    for dep in srcinfo_deps(d / ".SRCINFO"):
+        base = dep_base(dep)
+        if not base or ".so" in base:
+            continue
+        if out(["pacman", "-T", "--", base]).strip():
+            if base in repo_names():
+                missing.append(base)
+            else:
+                install_aur(base)
+    if missing:
+        run_priv(["pacman", "-S", "--needed", "--noconfirm", "--"] + missing)
+    subprocess.run(["makepkg", "-f", "--noconfirm"], cwd=d, check=True)
+    files = [f for f in d.glob("*.pkg.tar.*") if is_pkg_file(f)]
+    if not files:
+        raise RuntimeError(f"no package built for '{name}'")
+    for f in files:
+        install_archive(f)
+
+
+def install_local(tok):
+    path = Path(os.path.expanduser(local_path(tok)))
+    if not (path / "PKGBUILD").exists():
+        raise RuntimeError(f"no PKGBUILD in {path}")
+    subprocess.run(["makepkg", "-f", "--noconfirm"], cwd=path, check=True)
+    files = [f for f in path.glob("*.pkg.tar.*") if is_pkg_file(f)]
+    if not files:
+        raise RuntimeError(f"no package built in {path}")
+    for f in files:
+        install_archive(f)
+
+
+def run_plan(p, cfg):
+    if p.repo:
+        run_priv(["pacman", "-S", "--needed", "--noconfirm", "--"] + p.repo)
+    for name, ver, arch in p.pinned:
+        install_archive(arch)
+    for name in p.aur:
+        install_aur(name)
+    for tok in p.local:
+        install_local(tok)
+    apply_services(cfg)
+
+
+# ---------------------------------------------------------------------------
+# AUR RPC
+# ---------------------------------------------------------------------------
+
+
+def aur_rpc(url):
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            return json.load(r)
+    except Exception:
+        return None
+
+
+def aur_versions(names):
+    res = {}
+    for i in range(0, len(names), 50):
+        chunk = names[i : i + 50]
+        q = "&".join("arg[]=" + urllib.parse.quote(n) for n in chunk)
+        data = aur_rpc(f"https://aur.archlinux.org/rpc/v5/info?{q}")
+        if not data:
+            continue
+        for r in data.get("results", []):
+            res[r.get("Name", "")] = r.get("Version", "")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+INIT_SAMPLE = """\
+# pakt.conf — active groups are chosen by the 'use' line.
+# Whitespace separated names, no quotes. '#' starts a comment.
+
+use { base }
+
+group base {
+  base linux linux-firmware base-devel
+  # add your packages here, e.g.:
+  # helix git btop
+}
+
+# AUR packages are auto-detected; prefix with aur: to force an AUR build
+# when the name also exists in the official repos.
+# group extra {
+#   aur:spotify
+# }
+
+# Version pins:
+#   jq=1.8.1-2
+
+# Local PKGBUILD directories:
+#   local:~/Projects/ai-apps/pakt
+
+# Optional per-user extras, rendered to ~/.pakt/pakt.bashrc
+# (add this one line to your ~/.bashrc: . ~/.pakt/pakt.bashrc):
+# services { enable pipewire.socket }
+# aliases { ll=ls -l }
+# bashrc { export EDITOR=helix }
+"""
+
+
+def cmd_init(args):
+    if args:
+        die("usage: pakt init")
+    if CONF.exists():
+        die(f"{CONF} already exists")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    CONF.write_text(INIT_SAMPLE)
+    print(f"wrote {CONF}")
+
+
+def cmd_status(args):
+    if args:
+        die("usage: pakt status")
+    cfg = load_config()
+    p = make_plan(cfg)
+    print_plan(p)
+    svc = services_pending(cfg)
+    for act, unit in svc:
+        print(f"service: systemctl --user {act} {unit}")
+    if shell_pending(cfg):
+        print(f"shell: write {SHELL_SH}")
+        if not bashrc_imports():
+            print(f"shell: {shell_hint()}")
+    if p.empty() and not p.extra and not svc and not shell_pending(cfg):
+        print("up to date")
+
+
+def cmd_apply(args):
+    dry = yes = prune = rebuild_local = False
+    for a in args:
+        if a in ("-n", "--dry-run"):
+            dry = True
+        elif a in ("-y", "--yes"):
+            yes = True
+        elif a == "--prune":
+            prune = True
+        elif a == "--rebuild-local":
+            rebuild_local = True
+        elif a in ("-h", "--help"):
+            print("pakt apply [-n|--dry-run] [-y|--yes] [--prune] [--rebuild-local]")
+            return
+        else:
+            die(f"unknown option for apply: {a}")
+    cfg = load_config()
+    p = make_plan(cfg, rebuild_local)
+    print_plan(p)
+    svc = services_pending(cfg)
+    for act, unit in svc:
+        print(f"service: systemctl --user {act} {unit}")
+    shell_need = shell_pending(cfg)
+    if shell_need:
+        print(f"shell: write {SHELL_SH}")
+        if not bashrc_imports():
+            print(f"shell: {shell_hint()}")
+    todo = not p.empty() or svc or shell_need or (prune and p.extra)
+    if not todo:
+        print("up to date")
+        return
+    if dry:
+        if prune and p.extra:
+            print("prune: pacman -Rns", " ".join(p.extra))
+        return
+    if not confirm("Apply?", yes):
+        print("aborted.")
+        return
+    snapshot_state()
+    run_plan(p, cfg)
+    shell_apply(cfg)
+    if (cfg.aliases or cfg.bashrc) and not bashrc_imports():
+        print(f"shell: {shell_hint()}")
+    if prune and p.extra:
+        run_priv(["pacman", "-Rns", "--noconfirm", "--"] + p.extra)
+    save_state()
+    print("done")
+
+
+# ---------------------------------------------------------------------------
+# Formatter
+# ---------------------------------------------------------------------------
+
+
+def format_config(src, width=88):
+    """Canonical layout: 2-space indent, 88-col wrapping, comments kept.
+
+    `bashrc {}` stays verbatim (shell functions are never reflowed).
+    Returns (text, errors).
+    """
+    cfg, errors, _ = parse_config(src)
+    if errors:
+        return None, errors
+    lines = src.splitlines()
+    out = []
+    blank = [False]
+
+    def push(s):
+        if blank[0] and out:
+            out.append("")
+        blank[0] = False
+        out.append(s)
+
+    def comment_of(raw):
+        idx = raw.find("#")
+        return raw[idx:].rstrip() if idx >= 0 else None
+
+    def wrap_tokens(tokens, comment):
+        cur = ""
+        for t in tokens:
+            if not cur:
+                cur = t
+            elif 2 + len(cur) + 1 + len(t) <= width:
+                cur += " " + t
+            else:
+                push("  " + cur)
+                cur = t
+        if cur and comment and 2 + len(cur) + 2 + len(comment) <= width:
+            push("  " + cur + "  " + comment)
+        elif cur:
+            push("  " + cur)
+            if comment:
+                push("  " + comment.strip())
+        elif comment:
+            push("  " + comment.strip())
+
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        i += 1
+        code = strip_comment(raw)
+        toks = tokenize(code)
+        if not toks:
+            t = raw.strip()
+            if t:
+                push(t)
+            else:
+                blank[0] = True
+            continue
+        kw = toks[0]
+
+        if kw == "use":
+            items = []
+            inner_comments = []
+            done = "}" in toks
+            items.extend(t for t in toks[1:] if t not in "{}")
+            while not done and i < len(lines):
+                nxt = lines[i]
+                i += 1
+                c = comment_of(nxt)
+                if c and not strip_comment(nxt).strip():
+                    inner_comments.append(c.strip())
+                    continue
+                for t in tokenize(strip_comment(nxt)):
+                    if t == "}":
+                        done = True
+                        break
+                    items.append(t)
+            one = "use { " + " ".join(items) + " }"
+            if len(one) <= width:
+                push(one)
+            else:
+                push("use {")
+                for it in items:
+                    push("  " + it)
+                push("}")
+            for c in inner_comments:
+                push(c)
+
+        elif kw == "group":
+            name = toks[1] if len(toks) > 1 else ""
+            hcomment = comment_of(raw)
+            push(f"group {name} {{" + (f"  {hcomment}" if hcomment else ""))
+            buf = []
+
+            def flush(comment=None):
+                if not buf:
+                    if comment:
+                        push("  " + comment)
+                    return
+                rows, cur = [], ""
+                for t in buf:
+                    if not cur:
+                        cur = t
+                    elif 2 + len(cur) + 1 + len(t) <= width:
+                        cur += " " + t
+                    else:
+                        rows.append("  " + cur)
+                        cur = t
+                rows.append("  " + cur)
+                del buf[:]
+                if comment:
+                    if len(rows[-1]) + 2 + len(comment) <= width:
+                        rows[-1] += "  " + comment
+                    else:
+                        rows.append("  " + comment)
+                for r in rows:
+                    push(r)
+
+            rest = [t for t in toks[3:] if t not in "{}"]
+            buf.extend(rest)
+            if "}" in toks[3:]:
+                flush()
+                push("}")
+                continue
+            while i < len(lines):
+                nxt = lines[i]
+                i += 1
+                ntoks = tokenize(strip_comment(nxt))
+                nc = comment_of(nxt)
+                if ntoks == ["}"]:
+                    break
+                if not ntoks:
+                    if nc:
+                        flush()
+                        push("  " + nc.strip())
+                    else:
+                        flush()
+                        blank[0] = True
+                    continue
+                buf.extend(t for t in ntoks if t not in "{}")
+                if nc:
+                    flush(nc.strip())
+            flush()
+            push("}")
+
+        elif kw in ("services", "aliases"):
+            push(f"{kw} {{")
+            while i < len(lines):
+                nxt = lines[i]
+                i += 1
+                t = nxt.strip()
+                if not t:
+                    continue
+                if t == "}":
+                    break
+                if t.startswith("#"):
+                    push("  " + t)
+                    continue
+                c = comment_of(nxt)
+                body = strip_comment(nxt).strip()
+                if kw == "services":
+                    body = " ".join(body.split())
+                else:
+                    body = re.sub(r"\s*=\s*", "=", body, count=1)
+                push("  " + body + (f"  {c}" if c else ""))
+            push("}")
+
+        elif kw == "bashrc":
+            push("bashrc {")
+            depth = 0
+            heredoc = None
+            while i < len(lines):
+                l = lines[i].rstrip()
+                i += 1
+                t = l.strip()
+                if heredoc is not None:
+                    out.append(l)
+                    if t == heredoc:
+                        heredoc = None
+                    continue
+                if t == "}" and depth == 0:
+                    break
+                if not t:
+                    blank[0] = True
+                    continue
+                if t.startswith("#"):
+                    push("  " * (depth + 1) + t)
+                    continue
+                if t.startswith("}"):
+                    depth = max(0, depth - 1)
+                push("  " * (depth + 1) + t)
+                m = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", t)
+                if m:
+                    heredoc = m.group(1)
+                else:
+                    depth = max(0, depth + brace_delta(t))
+            push("}")
+
+        else:
+            push(raw.rstrip())
+
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out) + ("\n" if out else ""), []
+
+
+def cmd_fmt(args):
+    if len(args) > 1:
+        die("usage: pakt fmt [FILE]")
+    path = args[0] if args else "-"
+    if path == "-":
+        src = sys.stdin.read()
+    else:
+        try:
+            src = Path(path).read_text()
+        except OSError as e:
+            die(f"{path}: {e}")
+    text, errors = format_config(src)
+    if errors:
+        for line, msg in errors:
+            print(f"line {line}: {msg}" if line else msg, file=sys.stderr)
+        die("invalid config")
+    sys.stdout.write(text)
+
+
+def cmd_use(args):
+    if not args:
+        die("usage: pakt use <group>...")
+    cfg = load_config()
+    for g in args:
+        if g not in cfg.groups:
+            die(f"unknown group '{g}' (defined: {', '.join(cfg.groups)})")
+    write_conf(edit_use(CONF.read_text(), args))
+    print("use { " + " ".join(args) + " }")
+
+
+def cmd_install(args):
+    group = "base"
+    yes = no_apply = False
+    names, paths = [], []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-g", "--group"):
+            i += 1
+            if i >= len(args):
+                die("--group needs a value")
+            group = args[i]
+        elif a in ("-y", "--yes"):
+            yes = True
+        elif a == "--no-apply":
+            no_apply = True
+        elif a == "--path":
+            i += 1
+            if i >= len(args):
+                die("--path needs a value")
+            paths.append(args[i])
+        elif a in ("-h", "--help"):
+            print("pakt install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>...")
+            return
+        elif a.startswith("-"):
+            die(f"unknown option for install: {a}")
+        else:
+            names.append(a)
+        i += 1
+
+    cfg = load_config()
+    if not names and not paths:
+        die("usage: pakt install [-g GROUP] [--no-apply] <pkg|dir>...")
+
+    tokens = []
+    for pth in paths:
+        d = Path(os.path.expanduser(pth))
+        if not (d / "PKGBUILD").exists():
+            die(f"no PKGBUILD in {pth}")
+        tokens.append("local:" + str(d.resolve()))
+    for n in names:
+        d = Path(os.path.expanduser(n))
+        if d.is_dir() and (d / "PKGBUILD").exists():
+            tokens.append("local:" + str(d.resolve()))
+        else:
+            msg = validate_pkg(n)
+            if msg:
+                die(f"invalid package '{n}': {msg}")
+            tokens.append(n)
+
+    src = CONF.read_text()
+    new_src, added = edit_add(src, group, tokens)
+    if new_src != src:
+        write_conf(new_src)
+    for t in tokens:
+        print(f"{'added to' if added else 'already in'} group '{group}': {t}")
+    if no_apply:
+        return
+    cfg = load_config()
+    p = make_plan(cfg)
+    wanted = {tok_base(t) for t in tokens}
+    sel = Plan()
+    sel.repo = [x for x in p.repo if x in wanted]
+    sel.aur = [x for x in p.aur if x in wanted]
+    sel.local = [x for x in p.local if tok_base(x) in wanted]
+    sel.pinned = [x for x in p.pinned if x[0] in wanted]
+    sel.pinned_nosrc = [x for x in p.pinned_nosrc if x[0] in wanted]
+    if sel.empty() and not sel.pinned_nosrc:
+        print("nothing to install (already installed)")
+        return
+    print_plan(sel)
+    if not confirm("Install?", yes):
+        print("aborted.")
+        return
+    snapshot_state()
+    run_plan(sel, cfg)
+    save_state()
+    print("done")
+
+
+def cmd_uninstall(args):
+    dry = yes = config_only = False
+    targets = []
+    for a in args:
+        if a in ("-n", "--dry-run"):
+            dry = True
+        elif a in ("-y", "--yes"):
+            yes = True
+        elif a == "--config-only":
+            config_only = True
+        elif a in ("-h", "--help"):
+            print("pakt uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...")
+            return
+        elif a.startswith("-"):
+            die(f"unknown option for uninstall: {a}")
+        else:
+            targets.append(os.path.basename(a.rstrip("/")))
+    if not targets:
+        die("usage: pakt uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...")
+    load_config()
+    src = CONF.read_text()
+    new_src, removed = edit_remove(src, targets)
+    if not removed:
+        die(f"not found in config: {' '.join(targets)}")
+    write_conf(new_src)
+    print("removed from config:", " ".join(targets))
+    if config_only:
+        return
+    if dry:
+        print("remove: pacman -Rns", " ".join(targets))
+        return
+    if not confirm(f"Uninstall {' '.join(targets)}?", yes):
+        print("aborted.")
+        return
+    snapshot_state()
+    run_priv(["pacman", "-Rns", "--noconfirm", "--"] + targets)
+    save_state()
+    print("done")
+
+
+def cmd_pin(args):
+    apply = yes = False
+    specs = []
+    for a in args:
+        if a == "--apply":
+            apply = True
+        elif a in ("-y", "--yes"):
+            yes = True
+        elif a in ("-h", "--help"):
+            print("pakt pin [--apply] [-y|--yes] <pkg>=<pkgver>-<pkgrel>...")
+            return
+        elif a.startswith("-"):
+            die(f"unknown option for pin: {a}")
+        else:
+            specs.append(a)
+    if not specs:
+        die("usage: pakt pin [--apply] <pkg>=<pkgver>-<pkgrel>...")
+    cfg = load_config()
+    for s in specs:
+        if "=" not in s:
+            die(f"pin needs name=pkgver-pkgrel, got '{s}' (use 'pakt unpin' to drop a pin)")
+    active = {token_key(t) for t in cfg.active()}
+    src = CONF.read_text()
+    for s in specs:
+        name, ver = s.split("=", 1)
+        name = pkg_name(name)
+        if name not in active:
+            die(f"package '{name}' not found in config")
+        src, changed = edit_pin(src, name, ver)
+        if not changed:
+            die(f"package '{name}' not found in config")
+    write_conf(src)
+    print("pinned:", " ".join(specs))
+    if apply:
+        cmd_apply(["-y"] if yes else [])
+
+
+def cmd_unpin(args):
+    if not args:
+        die("usage: pakt unpin <pkg>...")
+    cfg = load_config()
+    active = {token_key(t) for t in cfg.active()}
+    raw = CONF.read_text()
+    src = raw
+    for name in args:
+        if name not in active:
+            die(f"package '{name}' not found in config")
+        src, changed = edit_pin(src, name, None)
+    write_conf(src)
+    print("unpinned:", " ".join(args))
+
+
+def cmd_export(args):
+    force = stdout = False
+    for a in args:
+        if a == "--force":
+            force = True
+        elif a == "--stdout":
+            stdout = True
+        elif a in ("-h", "--help"):
+            print("pakt export [--force|--stdout]")
+            return
+        else:
+            die(f"unknown option for export: {a}")
+    repos = repo_names()
+    names = sorted(explicit())
+    toks = [n if n in repos else f"aur:{n}" for n in names]
+    lines = [
+        "# pakt.conf — generated by `pakt export` from the current explicit packages.",
+        "# Edit groups / the 'use' line freely. 'pakt apply' installs what is missing;",
+        "# 'pakt apply --prune' removes explicit packages not listed in active groups.",
+        "",
+        "use { base }",
+        "",
+    ]
+    if toks:
+        lines.append("group base {")
+        lines += [f"  {t}" for t in toks]
+        lines.append("}")
+    else:
+        lines.append("group base { }")
+    text = "\n".join(lines) + "\n"
+    if stdout:
+        sys.stdout.write(text)
+        return
+    if CONF.exists() and not force:
+        die(f"{CONF} exists (use --force to overwrite, or --stdout to print)")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    CONF.write_text(text)
+    print(f"wrote {CONF}")
+
+
+def cmd_edit(args):
+    yes = False
+    for a in args:
+        if a in ("-y", "--yes"):
+            yes = True
+        elif a in ("-h", "--help"):
+            print("pakt edit [-y|--yes]")
+            return
+        else:
+            die(f"unknown option for edit: {a}")
+    if not CONF.exists():
+        cmd_init([])
+    ed = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not ed:
+        for prog in ("nano", "vim", "vi"):
+            if shutil.which(prog):
+                ed = prog
+                break
+    if not ed:
+        die("no editor found (set $VISUAL or $EDITOR)")
+    backup = CONF.with_name(CONF.name + ".bak")
+    shutil.copyfile(CONF, backup)
+    rc = subprocess.run([ed, str(CONF)]).returncode
+    if rc != 0:
+        die("editor failed")
+    try:
+        cfg, errors, _ = parse_config(CONF.read_text())
+    except OSError as e:
+        die(f"cannot read config after edit: {e}")
+    if errors:
+        for line, msg in errors:
+            print(f"line {line}: {msg}" if line else msg, file=sys.stderr)
+        die(f"invalid config (backup: {backup})")
+    backup.unlink()
+    print("config ok")
+    if yes or confirm("Apply now?"):
+        cmd_apply(["-y"])
+    else:
+        print("not applied")
+
+
+def cmd_list(args):
+    all_ = False
+    sort_by = "name"
+    limit = 0
+    filt = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--all", "-a"):
+            all_ = True
+        elif a in ("--sort", "-s"):
+            i += 1
+            if i >= len(args):
+                die("--sort needs a value")
+            sort_by = args[i]
+        elif a in ("--limit", "-n"):
+            i += 1
+            if i >= len(args):
+                die("--limit needs a value")
+            try:
+                limit = int(args[i])
+            except ValueError:
+                die("--limit needs a number")
+        elif a in ("--filter", "-f"):
+            i += 1
+            if i >= len(args):
+                die("--filter needs a value")
+            filt = args[i]
+        elif a in ("--no-header", "--no-summary", "-q"):
+            pass
+        elif a in ("-h", "--help"):
+            print("pakt list [--all] [--sort name|size|installed|group|help] [--limit N] [--filter Q]")
+            return
+        else:
+            die(f"unknown option for list: {a}")
+        i += 1
+    if sort_by == "help":
+        print("sort keys: name, size, installed, group")
+        return
+    cfg = load_config()
+    inst = installed()
+    rows = []
+    seen = set()
+    for u, _ in cfg.uses:
+        for tok in cfg.groups.get(u, []):
+            base = tok_base(tok)
+            if base in seen:
+                continue
+            seen.add(base)
+            src = "local" if local_path(tok) else ("aur" if tok.startswith("aur:") else "repo")
+            row = {
+                "name": base,
+                "installed": inst.get(base, "missing"),
+                "group": u,
+                "src": src,
+            }
+            rows.append(row)
+    if all_:
+        for name in sorted(explicit() - seen):
+            rows.append({"name": name, "installed": inst.get(name, "missing"), "group": "-", "src": "extra"})
+    if filt is not None:
+        rows = [r for r in rows if any(filt in str(v) for v in r.values())]
+    keys = {
+        "name": lambda r: r["name"],
+        "group": lambda r: (r["group"], r["name"]),
+        "installed": lambda r: (r["installed"], r["name"]),
+        "size": lambda r: (0, r["name"]),
+    }
+    if sort_by not in keys:
+        die(f"unknown sort key '{sort_by}' (try 'help')")
+    rows.sort(key=keys[sort_by])
+    if limit:
+        rows = rows[:limit]
+    w = max([len(r["name"]) for r in rows] + [4])
+    print(f"{'NAME':<{w}}  {'INSTALLED':<20} {'GROUP':<8} SRC")
+    for r in rows:
+        print(f"{r['name']:<{w}}  {r['installed']:<20} {r['group']:<8} {r['src']}")
+
+
+def cmd_why(args):
+    if not args:
+        die("usage: pakt why <pkg>...")
+    cfg = load_config()
+    decl = {}
+    for u, _ in cfg.uses:
+        for tok in cfg.groups.get(u, []):
+            decl[token_key(tok)] = u
+    for t in args:
+        name = token_key(t)
+        print(f"{name}:")
+        if name in decl:
+            print(f"  declared in group: {decl[name]}")
+        else:
+            print("  not declared in active groups")
+        p = subprocess.run(["pacman", "-Q", name], text=True, capture_output=True)
+        if p.returncode == 0:
+            print(f"  installed: {p.stdout.strip()}")
+            qi = out(["pacman", "-Qi", name])
+            for line in qi.splitlines():
+                if line.startswith("Install Reason"):
+                    print("  reason:" + line.split(":", 1)[1])
+                if line.startswith("Required By"):
+                    print("  required by:" + line.split(":", 1)[1])
+        else:
+            print("  not installed")
+
+
+def cmd_search(args):
+    aur = install = False
+    terms = []
+    for a in args:
+        if a == "--aur":
+            aur = True
+        elif a == "--repo":
+            aur = False
+        elif a == "--install":
+            install = True
+        elif a in ("-h", "--help"):
+            print("pakt search [--aur|--repo] [--install] <term>...")
+            return
+        elif a.startswith("-"):
+            die(f"unknown option for search: {a}")
+        else:
+            terms.append(a)
+    if not terms:
+        die("usage: pakt search [--aur|--repo] <term>...")
+    if not aur:
+        p = subprocess.run(["pacman", "-Ss", "--"] + terms, text=True, capture_output=True)
+        sys.stdout.write(p.stdout)
+        if p.returncode != 0:
+            print("no matches in repos")
+        return
+    q = urllib.parse.quote("+".join(terms), safe="")
+    data = aur_rpc(f"https://aur.archlinux.org/rpc/v5/search/{q}?by=name-desc")
+    results = (data or {}).get("results", [])
+    if not results:
+        print("no matches in AUR")
+        return
+    for r in sorted(results, key=lambda x: x.get("Name", "")):
+        print(f"aur/{r.get('Name','')} {r.get('Version','')}")
+
+
+def cmd_doctor(args):
+    if args:
+        die("usage: pakt doctor")
+    bad = 0
+    print(f"config: {CONF}")
+    if not CONF.exists():
+        print("  fail: missing (run 'pakt init')")
+        bad += 1
+    else:
+        cfg, errors, warnings = parse_config(CONF.read_text())
+        if errors:
+            for line, msg in errors:
+                print(f"  line {line}: {msg}" if line else f"  {msg}")
+            bad += 1
+        else:
+            print(f"  ok: {len(cfg.groups)} groups, {len(cfg.uses)} active")
+            for line, msg in warnings:
+                print(f"  warn: line {line}: {msg}" if line else f"  warn: {msg}")
+    print("tools:")
+    for t in ("pacman", "git", "curl", "makepkg", "systemctl"):
+        if shutil.which(t):
+            print(f"  ok: {t}")
+        else:
+            print(f"  missing: {t}")
+            if t in ("pacman", "git"):
+                bad += 1
+    if bad:
+        print(f"result: {bad} problem(s)")
+        sys.exit(1)
+    print("result: ok")
+
+
+def cmd_clean(args):
+    dry = yes = all_ = orphans_ = False
+    for a in args:
+        if a in ("-n", "--dry-run"):
+            dry = True
+        elif a in ("-y", "--yes"):
+            yes = True
+        elif a == "--all":
+            all_ = True
+        elif a == "--orphans":
+            orphans_ = True
+        elif a in ("-h", "--help"):
+            print("pakt clean [-n|--dry-run] [-y|--yes] [--all] [--orphans]")
+            return
+        else:
+            die(f"unknown option for clean: {a}")
+    targets = []
+    if BUILD.is_dir():
+        targets.append(BUILD)
+    if all_:
+        for d in (ROOT / "cache", STORE):
+            if d.is_dir():
+                targets.append(d)
+    for t in targets:
+        print(f"remove: {t}")
+    orph = orphans() if orphans_ else []
+    if orphans_:
+        print("orphans:", " ".join(orph) if orph else "none")
+    if not targets and not orph:
+        print("nothing to clean")
+        return
+    if dry:
+        return
+    if not confirm("Clean?", yes):
+        print("aborted.")
+        return
+    for t in targets:
+        shutil.rmtree(t)
+    if orph:
+        run_priv(["pacman", "-Rns", "--noconfirm", "--"] + orph)
+    print("done")
+
+
+def cmd_rollback(args):
+    yes = False
+    for a in args:
+        if a in ("-y", "--yes"):
+            yes = True
+        elif a in ("-h", "--help"):
+            print("pakt rollback [-y|--yes]")
+            return
+        else:
+            die(f"unknown option for rollback: {a}")
+    if not STATE_PREV.exists():
+        die("no state.prev to roll back to (run an apply/install first)")
+    prev = load_state_file(STATE_PREV)
+    inst = installed()
+
+    added = sorted(n for n in inst if n not in prev)
+    changed = sorted(n for n in prev if inst.get(n) != prev[n][0])
+    restore = []
+    lost = []
+    for n in changed:
+        ver = prev[n][0]
+        arch = find_archive(n, ver)
+        if arch:
+            restore.append((n, ver, arch))
+        else:
+            lost.append(f"{n}-{ver}")
+
+    print("rollback plan:")
+    for n in added:
+        print(f"  remove   {n}")
+    if lost:
+        print(f"  warning: missing archives (no versions will be changed): {', '.join(lost)}")
+        restore = []
+    else:
+        for n, ver, _ in restore:
+            print(f"  restore  {n} {ver}")
+    if not added and not restore:
+        die("nothing that can be rolled back")
+    if not confirm("Roll back?", yes):
+        print("aborted.")
+        return
+    if added:
+        flag = "-Rdd" if restore else "-R"
+        run_priv(["pacman", flag, "--noconfirm", "--"] + added)
+    if restore:
+        paths = [str(a) for _, _, a in restore]
+        run_priv(["pacman", "-U", "--noconfirm", "--"] + paths)
+        asdeps = [n for n, _, _ in restore if not prev[n][1]]
+        if asdeps:
+            run_priv(["pacman", "-D", "--asdeps", "--"] + asdeps)
+    print("done")
+
+
+def cmd_upgrade(args):
+    dry = yes = check = False
+    for a in args:
+        if a in ("-n", "--dry-run"):
+            dry = True
+        elif a in ("-y", "--yes"):
+            yes = True
+        elif a == "--check":
+            check = True
+        elif a in ("-h", "--help"):
+            print("pakt upgrade [-n|--dry-run] [-y|--yes] [--check]")
+            return
+        else:
+            die(f"unknown option for upgrade: {a}")
+    cfg = load_config()
+    pinned = sorted({token_key(t) for u, _ in cfg.uses for t in cfg.groups.get(u, []) if tok_ver(t)})
+    if check:
+        print("repo updates:")
+        p = subprocess.run(["pacman", "-Qu"], text=True, capture_output=True)
+        print(p.stdout.rstrip() if p.stdout.strip() else "  none")
+        aur_tokens = [
+            token_key(t)
+            for u, _ in cfg.uses
+            for t in cfg.groups.get(u, [])
+            if t.startswith("aur:") or (tok_base(t) not in repo_names() and local_path(t) is None)
+        ]
+        if aur_tokens:
+            vers = aur_versions(sorted(set(aur_tokens)))
+            inst = installed()
+            ups = [f"{n} {inst.get(n,'?')} -> {v}" for n, v in vers.items() if inst.get(n) != v]
+            print("AUR updates:")
+            print("\n".join("  " + x for x in ups) if ups else "  none")
+        return
+    cmd = ["pacman", "-Syu", "--noconfirm"]
+    if pinned:
+        cmd += ["--ignore", ",".join(pinned)]
+    if dry:
+        print(" ".join(cmd))
+        return
+    if not confirm("Upgrade system?", yes):
+        print("aborted.")
+        return
+    snapshot_state()
+    run_priv(cmd)
+    p = make_plan(cfg)
+    print_plan(p)
+    run_plan(p, cfg)
+    shell_apply(cfg)
+    save_state()
+    print("done")
+
+
+def cmd_completions(args):
+    if args and args[0] != "bash":
+        die("usage: pakt completions bash")
+    print(
+        r"""_pakt() {
+  local cur
+  cur=${COMP_WORDS[COMP_CWORD]}
+  local cmds="apply upgrade install uninstall status doctor clean why list use search pin unpin rollback export init edit completions fmt help version"
+  if ((COMP_CWORD == 1)); then
+    COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
+    return
+  fi
+  case ${COMP_WORDS[1]} in
+    use)
+      local groups
+      groups=$(awk '$1=="group"{print $2}' "$HOME/.pakt/pakt.conf" 2>/dev/null)
+      COMPREPLY=($(compgen -W "$groups" -- "$cur"))
+      ;;
+    install|uninstall|why)
+      COMPREPLY=($(compgen -W "$(pacman -Qq 2>/dev/null)" -- "$cur"))
+      ;;
+  esac
+}
+complete -F _pakt pakt"""
+    )
+
+
+HELP = """\
+pakt — declarative package sets for Arch (pacman stays authoritative)
+
+usage: pakt [--root DIR] <command> [options]
+
+  apply [-n|--dry-run] [-y|--yes] [--prune] [--rebuild-local]
+                                      install missing + build missing AUR/local
+  upgrade [-n|--dry-run] [-y|--yes] [--check]
+                                      pacman -Syu (pins held) + AUR/local + reconcile
+  install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>...
+                                      add to config and install only named item(s)
+  uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...
+                                      remove from config and uninstall (pacman -Rns)
+  status                              show what apply would do (read-only)
+  doctor                              validate config, tools, conflicts, AUR, disk
+  clean [-n|--dry-run] [-y|--yes] [--all] [--orphans]
+                                      remove build dirs, caches, old archives
+  why <pkg>...                        declaration, install reason, deps
+  list [--all] [--sort name|size|installed|group] [--limit N] [--filter Q]
+                                      declared packages, version, group, source
+  use <group>...                      set the active groups in the 'use' line
+  search [--aur|--repo] <term>...     search official repos and AUR
+  pin [--apply] [-y|--yes] <pkg>=<pkgver>-<pkgrel>...
+  unpin <pkg>...                      drop version pins (back to latest)
+  rollback [-y|--yes]                 undo last apply/install
+  export [--force|--stdout]           write pakt.conf from current explicit packages
+  init                                write a starter pakt.conf
+  edit [-y|--yes]                     edit pakt.conf in $EDITOR, validate, offer apply
+  completions bash                    print bash completion script
+  fmt [FILE]                          canonicalize pakt.conf (stdin or FILE → stdout)
+  help <command> | version
+
+Root defaults to ~/.pakt (override with --root or PAKT_ROOT).
+Config: <root>/pakt.conf — use { ... }, group NAME { ... }, # comments, no quotes.
+User-only extras: services { enable unit ... }, aliases { ll=ls -l }, bashrc { ... }."""
+
+SUBHELP = {
+    "apply": "pakt apply [-n|--dry-run] [-y|--yes] [--prune] [--rebuild-local]",
+    "upgrade": "pakt upgrade [-n|--dry-run] [-y|--yes] [--check]",
+    "install": "pakt install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>...",
+    "uninstall": "pakt uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...",
+    "status": "pakt status — show what apply would do (read-only)",
+    "doctor": "pakt doctor — validate config, tools, conflicts",
+    "clean": "pakt clean [-n|--dry-run] [-y|--yes] [--all] [--orphans]",
+    "why": "pakt why <pkg>...",
+    "list": "pakt list [--all] [--sort KEY] [--limit N] [--filter Q]",
+    "use": "pakt use <group>... — rewrite the 'use { ... }' line",
+    "search": "pakt search [--aur|--repo] <term>...",
+    "pin": "pakt pin [--apply] [-y|--yes] <pkg>=<pkgver>-<pkgrel>...",
+    "unpin": "pakt unpin <pkg>...",
+    "rollback": "pakt rollback [-y|--yes]",
+    "export": "pakt export [--force|--stdout]",
+    "init": "pakt init — write a starter pakt.conf",
+    "edit": "pakt edit [-y|--yes]",
+    "completions": "pakt completions bash",
+    "fmt": "pakt fmt [FILE] — canonicalize pakt.conf (comments and order preserved)",
+    "version": "pakt version",
+}
+
+
+def main(argv):
+    global ROOT, CONF, STATE, STATE_PREV, STORE, BUILD
+    args = list(argv)
+    while args and args[0] == "--root":
+        if len(args) < 2:
+            die("--root needs a directory")
+        ROOT = Path(args[1])
+        args = args[2:]
+    CONF = ROOT / "pakt.conf"
+    STATE = ROOT / "state"
+    STATE_PREV = ROOT / "state.prev"
+    STORE = ROOT / "store"
+    BUILD = ROOT / "build"
+    globals()["SHELL_SH"] = ROOT / "pakt.bashrc"
+
+    cmd = args[0] if args else "help"
+    rest = args[1:]
+    if cmd in SUBHELP and rest and rest[0] in ("-h", "--help"):
+        print(SUBHELP[cmd])
+        return
+    dispatch = {
+        "apply": cmd_apply,
+        "upgrade": cmd_upgrade,
+        "install": cmd_install,
+        "uninstall": cmd_uninstall,
+        "status": cmd_status,
+        "doctor": cmd_doctor,
+        "clean": cmd_clean,
+        "why": cmd_why,
+        "list": cmd_list,
+        "use": cmd_use,
+        "fmt": cmd_fmt,
+        "search": cmd_search,
+        "pin": cmd_pin,
+        "unpin": cmd_unpin,
+        "rollback": cmd_rollback,
+        "export": cmd_export,
+        "init": cmd_init,
+        "edit": cmd_edit,
+        "completions": cmd_completions,
+    }
+    if cmd in dispatch:
+        try:
+            dispatch[cmd](rest)
+        except RuntimeError as e:
+            die(str(e))
+        except KeyboardInterrupt:
+            sys.exit(130)
+        return
+    if cmd == "help":
+        if rest and rest[0] in SUBHELP:
+            print(SUBHELP[rest[0]])
+        else:
+            print(HELP)
+        return
+    if cmd in ("version", "--version"):
+        print(f"pakt {PAKT_VERSION}")
+        return
+    if cmd in ("-h", "--help"):
+        print(HELP)
+        return
+    die(f"unknown command '{cmd}' (try 'pakt help')")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
