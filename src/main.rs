@@ -5,6 +5,7 @@ mod apply;
 mod aur;
 mod complete;
 mod config;
+mod curl;
 mod info;
 mod json;
 mod local;
@@ -21,7 +22,8 @@ mod versions;
 use config::Config;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use util::Res;
 
 const HELP: &str = "\
@@ -29,49 +31,144 @@ pakt — declarative package sets for Arch (pacman stays authoritative)
 
 usage: pakt [--root DIR] <command> [options]
 
-  apply [-n|--dry-run] [-y|--yes] [--prune] [--rebuild-local]  install missing + build missing AUR/local
-  update [-n|--dry-run] [-y|--yes]     pacman -Syu (pins held) + upgrade AUR/local + reconcile
-  upgrade                             alias for update
-  install [-g GROUP] [-y|--yes] <pkg>...   add to config and install now (default group: base)
-  uninstall [-n|--dry-run] [-y|--yes] <pkg>...  remove from config and uninstall (pacman -Rns)
-  prune [-n|--dry-run] [-y|--yes]     remove explicitly installed packages not in config
-  status                              show what apply/update would do
-  preflight | doctor                  check tools, conflicts, AUR names, disk, user config
+  apply [-n|--dry-run] [-y|--yes] [--prune] [--rebuild-local] [-i|--interactive]
+                                      install missing + build missing AUR/local
+  upgrade [-n|--dry-run] [-y|--yes] [--check]
+                                      pacman -Syu (pins held) + AUR/local + reconcile
+  install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>...
+                                      add to config and install only named item(s)
+  install --curl NAME=URL | --curl NAME COMMAND [--curl-check CMD]
+                                      run external installer in isolated HOME
+  (dir => local:<abs>; curl runs in isolated HOME ~/.pakt/curl/NAME/home)
+  uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...
+                                      remove from config and uninstall (pacman -Rns)
+  status                              show what apply/upgrade would do (read-only)
+  doctor                              validate config, tools, conflicts, AUR, disk
+  clean [-n|--dry-run] [-y|--yes] [--all] [--orphans]
+                                      remove build dirs, caches, old archives
+  why <pkg>...                        declaration, install reason, reverse/forward deps
   list [opts]                        declared packages: version, size, update, date, group
     --all -a        include undeclared explicit packages
     --repo|-R --aur|-A --local|-L   filter by source
     --updates|-u --missing --pinned  only matching rows
-    --sort|-s KEY   name|src|size|installed|latest|updated|group|update
+    --sort|-s KEY   name|src|size|installed|latest|updated|group|update (or 'help')
     --reverse|-r    flip sort direction (size/updated default: newest/largest first)
     --limit|-n N    show first N rows (--top)
     --filter|-f Q   substring match name/src/installed/latest/group/note
     --tsv           tab-separated, no header/summary (for scripts)
     --no-header --no-summary|-q    trim table output
     --json                         JSON array output (for scripts)
-  clean [-n|--dry-run] [-y|--yes] [--all]  remove build dirs, download cache, stale archives
-  orphans [-n|--dry-run] [--remove] [-y|--yes]   list or remove orphaned dependencies
-  why <pkg>...                       show declaration, install reason, reverse + forward deps
-  check                               validate pakt.conf without touching anything
-  add [-g GROUP] <pkg>...             add packages to a group (default: base)
-  remove <pkg>...                     remove packages from all groups
+  list --versions [--all] <pkg>...    versions: installed, cached, Arch Linux Archive
   use <group>...                      set the active groups in the 'use' line
   search [--aur|--repo] [--json] [--install] <term>...  search official repos + AUR
-  versions [--all] <pkg>...           list versions: installed, cached, Arch Linux Archive
-  pin <pkg>=<ver>...                  pin exact versions in pakt.conf (e.g. jq=1.8.1-2)
+  pin [--apply] [-y|--yes] <pkg>=<pkgver>-<pkgrel>...   pin exact versions
   unpin <pkg>...                      drop version pins (back to latest)
-  downgrade [-y] <pkg>=<ver>...       pin version(s) and apply (uses cache, then ALA download)
-  rollback [-y|--yes]                 undo the last apply (previous package set)
-  files [--all|--paths] <pkg>...      summarize package files by directory (+ refresh symlink view)
-  usage [N]                           top N largest installed packages (default 10) + pakt footprint
-  export [--force|--stdout]           write pakt.conf from current explicit packages (preserves groups/pins/aur:/local:)
+  rollback [-y|--yes]                undo last apply/install (packages + curl entries)
+  export [--force|--stdout]           write pakt.conf from current explicit packages
   init                                write a starter pakt.conf
-  completions <bash|zsh|fish>         print shell completion script
-  lsp                                 editor language server for pakt.conf (completions over stdio)
+  edit [-y|--yes]                     edit pakt.conf in $EDITOR, validate, offer apply
+  completions bash                    print bash completion script
+  help <command>                      show help for one command
   version | help
 
 Root defaults to ~/.pakt (override with --root or PAKT_ROOT).
 Config: <root>/pakt.conf — use { ... }, group NAME { ... }, # comments, no quotes.
 User-only extras: services { enable unit ... }, aliases { ll=ls -l }, bashrc { ... }.";
+
+fn sub_help(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "apply" => "\
+pakt apply — install missing packages and apply services/shell
+usage: pakt apply [-n|--dry-run] [-y|--yes] [--prune] [--rebuild-local] [-i|--interactive]
+  -n, --dry-run      print the plan without changing anything
+  -y, --yes          skip confirmation
+  --prune            remove explicit packages not declared in the config
+  --rebuild-local    rebuild local:<dir> packages even if versions match
+  -i, --interactive  pick each planned step",
+        "upgrade" => "\
+pakt upgrade — pacman -Syu (pins held), upgrade AUR/local, then reconcile
+usage: pakt upgrade [-n|--dry-run] [-y|--yes] [--check]
+  --check            list available updates without root",
+        "install" => "\
+pakt install — add to config and install only the named item(s)
+usage: pakt install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>...
+       pakt install [-y|--yes] [--no-apply] --curl NAME=URL [--curl-check CMD]
+       pakt install [-y|--yes] [--no-apply] --curl NAME COMMAND [--curl-check CMD]
+  -g, --group GROUP  target group (default: base)
+  -y, --yes          skip confirmation
+  --no-apply         only edit pakt.conf / record curl entry
+  --path DIR         local PKGBUILD dir (repeatable)
+  --curl NAME=URL    run 'curl -fsSL URL | bash' in isolated HOME
+  --curl NAME CMD    run a shell command in isolated HOME (<root>/curl/NAME/home)
+  --curl-check CMD   skip when CMD succeeds (same isolated env, repeat --curl)
+  rollback automatically removes <root>/curl/NAME (no uninstall command needed)
+  a directory with PKGBUILD becomes local:<abs-path>
+  only named packages are built/installed; use 'pakt apply' to converge all",
+        "uninstall" => "\
+pakt uninstall — remove from config and system (pacman -Rns)
+usage: pakt uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...
+  --config-only      only edit pakt.conf, keep packages",
+        "status" => "\
+pakt status — show what apply would do (read-only)
+usage: pakt status",
+        "doctor" => "\
+pakt doctor — validate config, tools, conflicts, AUR, disk
+usage: pakt doctor
+  prints fix hints; exits non-zero on errors",
+        "clean" => "\
+pakt clean — remove build dirs, caches, old archives
+usage: pakt clean [-n|--dry-run] [-y|--yes] [--all] [--orphans]
+  --all              drop all pakt caches
+  --orphans          remove orphan deps (pacman -Qdtq)",
+        "why" => "\
+pakt why — declaration, install reason, reverse/forward deps
+usage: pakt why <pkg>...",
+        "list" => "\
+pakt list — declared packages: version, size, update, date, group
+usage: pakt list [opts] | pakt list --versions [--all] <pkg>...
+  --sort|-s KEY      name|src|size|installed|latest|updated|group|update
+  --versions         list installed/cached/ALA versions for packages
+  --all -a           include undeclared explicit packages
+  --tsv --json --no-header --no-summary",
+        "use" => "\
+pakt use — rewrite the 'use { ... }' line
+usage: pakt use <group>...
+  group must be defined in pakt.conf",
+        "search" => "\
+pakt search — search official repos and AUR
+usage: pakt search [--aur|--repo] [--json] [--install] <term>...
+  --install          install selected result into config",
+        "pin" => "\
+pakt pin — pin exact versions in pakt.conf
+usage: pakt pin [--apply] [-y|--yes] <pkg>=<pkgver>-<pkgrel>...",
+        "unpin" => "\
+pakt unpin — drop version pins (back to latest)
+usage: pakt unpin <pkg>...",
+        "rollback" => "\
+pakt rollback — restore state.prev and undo newly installed curl entries
+usage: pakt rollback [-y|--yes]",
+        "export" => "\
+pakt export — write pakt.conf from explicit packages
+usage: pakt export [--force] [--stdout]
+  --force            overwrite existing pakt.conf",
+        "init" => "\
+pakt init — write a starter pakt.conf
+usage: pakt init",
+        "edit" => "\
+pakt edit — open pakt.conf in $EDITOR, validate, offer apply
+usage: pakt edit [-y|--yes]
+  -y, --yes          apply automatically if config is valid
+  editor: $VISUAL, $EDITOR, then nano/vim/vi
+  creates a starter pakt.conf if missing",
+        "completions" => "\
+pakt completions — print bash completion script
+usage: pakt completions bash",
+        "version" => "\
+pakt version — print the pakt version
+usage: pakt version",
+        _ => return None,
+    })
+}
 
 extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
@@ -107,8 +204,30 @@ fn real_main() -> Res<()> {
     };
     let cmd = args.first().cloned().unwrap_or_default();
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    // Per-subcommand help: `pakt <cmd> --help` / `-h`.
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        if matches!(cmd.as_str(), "help" | "--help" | "-h") {
+            return Err("unknown help topic (usage: pakt help [command])".into());
+        }
+        return match sub_help(&cmd) {
+            Some(text) => {
+                println!("{text}");
+                Ok(())
+            }
+            None => Err(format!("unknown command '{cmd}' (try: pakt help)")),
+        };
+    }
     match cmd.as_str() {
         "" | "help" | "--help" | "-h" => {
+            if let Some(topic) = rest.first() {
+                return match sub_help(topic) {
+                    Some(text) => {
+                        println!("{text}");
+                        Ok(())
+                    }
+                    None => Err(format!("unknown help topic '{topic}' (try: pakt help)")),
+                };
+            }
             println!("{HELP}");
             Ok(())
         }
@@ -117,32 +236,29 @@ fn real_main() -> Res<()> {
             Ok(())
         }
         "init" => cmd_init(&root),
-        "check" => cmd_check(&root),
+        "edit" => cmd_edit(&root, rest),
         "status" => apply::status(&root),
         "apply" => cmd_apply(&root, rest),
-        "update" | "upgrade" => cmd_update(&root, rest),
+        "upgrade" => cmd_upgrade(&root, rest),
         "install" => cmd_install(&root, rest),
         "uninstall" => cmd_uninstall(&root, rest),
         "clean" => cmd_clean(&root, rest),
-        "preflight" | "doctor" => preflight::cmd(&root),
-        "prune" => cmd_prune(&root, rest),
-        "list" => info::list(&root, rest),
+        "doctor" => preflight::cmd(&root),
+        "list" => {
+            if rest.first().map(String::as_str) == Some("--versions") {
+                cmd_versions(&root, &rest[1..])
+            } else {
+                info::list(&root, rest)
+            }
+        }
         "why" => info::why(&root, rest),
-        "orphans" => info::orphans(&root, rest),
         "export" => cmd_export(&root, rest),
-        "add" => cmd_add(&root, rest),
-        "remove" => cmd_remove(&root, rest),
         "use" => cmd_use(&root, rest),
         "search" => cmd_search(&root, rest),
-        "versions" => cmd_versions(&root, rest),
         "pin" => cmd_pin(&root, rest),
         "unpin" => cmd_unpin(&root, rest),
-        "downgrade" => cmd_downgrade(&root, rest),
         "rollback" => cmd_rollback(&root, rest),
-        "files" => cmd_files(&root, rest),
-        "usage" => cmd_usage(&root, rest),
         "completions" => cmd_completions(rest),
-        "lsp" => lsp::serve(&root),
         "__complete" => complete::complete(&root, rest.first().map(String::as_str).unwrap_or("")),
         other => Err(format!("unknown command '{other}' (try: pakt help)")),
     }
@@ -182,6 +298,67 @@ group base {
     Ok(())
 }
 
+fn editor_command() -> Res<String> {
+    for key in ["VISUAL", "EDITOR"] {
+        if let Ok(v) = env::var(key) {
+            if !v.trim().is_empty() {
+                return Ok(v);
+            }
+        }
+    }
+    for prog in ["nano", "vim", "vi"] {
+        if util::find_in_path(prog).is_some() {
+            return Ok(prog.to_string());
+        }
+    }
+    Err("no editor found (set $VISUAL or $EDITOR)".into())
+}
+
+fn cmd_edit(root: &Path, rest: &[String]) -> Res<()> {
+    let mut yes = false;
+    for a in rest {
+        match a.as_str() {
+            "-y" | "--yes" => yes = true,
+            _ => return Err("usage: pakt edit [-y|--yes]".into()),
+        }
+    }
+    let p = util::config_path(root);
+    if !p.exists() {
+        cmd_init(root)?;
+    }
+    let before = fs::read_to_string(&p)
+        .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    let editor = editor_command()?;
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("pakt-edit")
+        .arg(&p)
+        .status()
+        .map_err(|e| format!("cannot run editor '{editor}': {e}"))?;
+    if !status.success() {
+        return Err(format!("editor exited with {status}"));
+    }
+    let after = fs::read_to_string(&p)
+        .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    if after == before {
+        println!("config unchanged.");
+        return Ok(());
+    }
+    let cfg = Config::parse(&after).map_err(|errs| {
+        let msg = errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+        format!("{}: {msg}", p.display())
+    })?;
+    cfg.active()?;
+    println!("config ok: {}", p.display());
+    if util::confirm("Apply?", yes) {
+        apply::apply_opts(root, false, true, false, false)?;
+    } else {
+        println!("not applied (run: pakt apply)");
+    }
+    Ok(())
+}
+
 fn cmd_check(root: &std::path::Path) -> Res<()> {
     let cfg = apply::load_config(root)?;
     let active = cfg.active()?;
@@ -211,23 +388,54 @@ fn cmd_apply(root: &std::path::Path, rest: &[String]) -> Res<()> {
     apply::apply_opts(root, dry, yes, prune, rebuild_local)
 }
 
-fn cmd_update(root: &std::path::Path, rest: &[String]) -> Res<()> {
+fn cmd_upgrade(root: &std::path::Path, rest: &[String]) -> Res<()> {
     let mut dry = false;
     let mut yes = false;
     for a in rest {
         match a.as_str() {
             "-n" | "--dry-run" => dry = true,
             "-y" | "--yes" => yes = true,
-            other => return Err(format!("update: unknown option '{other}'")),
+            "--check" => return apply::status(root),
+            other => return Err(format!("upgrade: unknown option '{other}'")),
         }
     }
     apply::update(root, dry, yes)
 }
 
+fn looks_like_local_path(s: &str) -> bool {
+    s == "."
+        || s == ".."
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with('/')
+        || s.starts_with("~/")
+}
+
+/// Turn a local directory argument into `local:<absolute-path>`.
+/// Leaves package names and explicit `aur:`/`local:` tokens untouched.
+fn normalize_pkg_arg(raw: &str) -> Res<String> {
+    if raw.starts_with("local:") || raw.starts_with("aur:") {
+        return Ok(raw.to_string());
+    }
+    let is_dir = Path::new(raw).join("PKGBUILD").is_file();
+    if !looks_like_local_path(raw) && !raw.contains('/') && !is_dir {
+        return Ok(raw.to_string());
+    }
+    let path = local::expand_path(raw);
+    let abs = fs::canonicalize(&path)
+        .map_err(|e| format!("install: cannot resolve local package '{}': {e}", path.display()))?;
+    if !abs.join("PKGBUILD").is_file() {
+        return Err(format!("install: no PKGBUILD in {}", abs.display()));
+    }
+    Ok(format!("local:{}", abs.display()))
+}
+
 fn cmd_install(root: &std::path::Path, rest: &[String]) -> Res<()> {
     let mut group: Option<String> = None;
     let mut yes = false;
+    let mut no_apply = false;
     let mut pkgs: Vec<String> = Vec::new();
+    let mut curls: Vec<curl::Entry> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -236,25 +444,94 @@ fn cmd_install(root: &std::path::Path, rest: &[String]) -> Res<()> {
                 group = Some(rest.get(i).cloned().ok_or("install: --group needs a value")?);
             }
             "-y" | "--yes" => yes = true,
+            "--no-apply" => no_apply = true,
+            "--curl" => {
+                i += 1;
+                let spec = rest
+                    .get(i)
+                    .cloned()
+                    .ok_or("install: --curl needs NAME=URL or NAME COMMAND")?;
+                let (name, command) = if let Some((n, val)) = spec.split_once('=') {
+                    (n.trim().to_string(), curl::command_from_value(val)?)
+                } else {
+                    i += 1;
+                    let val = rest
+                        .get(i)
+                        .cloned()
+                        .ok_or("install: --curl NAME needs COMMAND or NAME=URL")?;
+                    (spec, curl::command_from_value(&val)?)
+                };
+                let e = curl::Entry {
+                    name,
+                    command,
+                    check: String::new(),
+                    installed: false,
+                };
+                curl::validate(&e)?;
+                curls.push(e);
+            }
+            "--curl-check" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .cloned()
+                    .ok_or("install: --curl-check needs a value")?;
+                let last = curls
+                    .last_mut()
+                    .ok_or("install: --curl-check must follow --curl")?;
+                last.check = val;
+                curl::validate(last)?;
+            }
+            "--path" => {
+                i += 1;
+                let p = rest
+                    .get(i)
+                    .cloned()
+                    .ok_or("install: --path needs a value")?;
+                // Bare names must read as paths so normalization treats
+                // them as local dirs instead of repo package names.
+                let p = if looks_like_local_path(&p) || p.contains('/') {
+                    p
+                } else {
+                    format!("./{p}")
+                };
+                pkgs.push(p);
+            }
             a if a.starts_with('-') => return Err(format!("install: unknown option '{a}'")),
             a => pkgs.push(a.to_string()),
         }
         i += 1;
     }
-    if pkgs.is_empty() {
-        return Err("usage: pakt install [-g GROUP] [-y|--yes] <pkg>...".into());
+    if pkgs.is_empty() && curls.is_empty() {
+        return Err(
+            "usage: pakt install [-g GROUP] [-y|--yes] [--no-apply] [--path DIR] <pkg|dir>... | --curl NAME=URL | --curl NAME COMMAND"
+                .into(),
+        );
     }
-    let (chosen_group, n) = add_packages(root, group, &pkgs)?;
-    if n > 0 {
-        println!("added {n} package(s) to group '{chosen_group}'.");
+    let mut normalized = Vec::with_capacity(pkgs.len());
+    for p in &pkgs {
+        normalized.push(normalize_pkg_arg(p)?);
     }
-    if activate_group(root, &chosen_group)? {
-        println!("activated group '{chosen_group}'.");
+    if !pkgs.is_empty() {
+        let (chosen_group, n) = add_packages(root, group, &normalized)?;
+        if n > 0 {
+            println!("added {n} package(s) to group '{chosen_group}'.");
+        }
+        if activate_group(root, &chosen_group)? {
+            println!("activated group '{chosen_group}'.");
+        }
     }
-    apply::apply_opts(root, false, yes, false, false)
+    if no_apply {
+        if !curls.is_empty() {
+            curl::upsert(root, &curls)?;
+            println!("added {} curl installer(s) (not installed; run pakt apply).", curls.len());
+        }
+        return Ok(());
+    }
+    apply::install_now(root, &normalized, &curls, yes)
 }
 
-/// Add packages to config (activating the target group) and apply immediately.
+/// Add packages to config (activating the target group) and install only them.
 /// Used by `pakt install` and `pakt search --install`.
 pub(crate) fn install_packages_now(
     root: &std::path::Path,
@@ -269,23 +546,37 @@ pub(crate) fn install_packages_now(
     if activate_group(root, &chosen_group)? {
         println!("activated group '{chosen_group}'.");
     }
-    apply::apply_opts(root, false, yes, false, false)
+    apply::install_now(root, pkgs, &[], yes)
 }
 
 fn cmd_uninstall(root: &std::path::Path, rest: &[String]) -> Res<()> {
     let mut dry = false;
     let mut yes = false;
+    let mut config_only = false;
     let mut pkgs: Vec<String> = Vec::new();
     for a in rest {
         match a.as_str() {
             "-n" | "--dry-run" => dry = true,
             "-y" | "--yes" => yes = true,
+            "--config-only" => config_only = true,
             x if x.starts_with('-') => return Err(format!("uninstall: unknown option '{x}'")),
             x => pkgs.push(x.to_string()),
         }
     }
     if pkgs.is_empty() {
-        return Err("usage: pakt uninstall [-n|--dry-run] [-y|--yes] <pkg>...".into());
+        return Err(
+            "usage: pakt uninstall [-n|--dry-run] [-y|--yes] [--config-only] <pkg|dir>...".into(),
+        );
+    }
+    if config_only {
+        let (text, _cfg) = read_config_text(root)?;
+        let (new_text, n) = config::edit_remove(&text, &pkgs)?;
+        if n == 0 {
+            return Err("uninstall: no matching package(s) in config".into());
+        }
+        write_config_text(root, &new_text)?;
+        println!("removed {n} package(s) from config.");
+        return Ok(());
     }
     let (text, _cfg) = read_config_text(root)?;
     let installed = pacman::installed()?;
@@ -351,15 +642,25 @@ fn cmd_clean(root: &std::path::Path, rest: &[String]) -> Res<()> {
     let mut dry = false;
     let mut yes = false;
     let mut all = false;
+    let mut orphans = false;
     for a in rest {
         match a.as_str() {
             "-n" | "--dry-run" => dry = true,
             "-y" | "--yes" => yes = true,
             "--all" => all = true,
+            "--orphans" => orphans = true,
             other => return Err(format!("clean: unknown option '{other}'")),
         }
     }
-    apply::clean(root, dry, yes, all)
+    apply::clean(root, dry, yes, all)?;
+    if orphans {
+        let mut args: Vec<String> = vec!["--remove".into()];
+        if yes {
+            args.push("-y".into());
+        }
+        info::orphans(root, &args)?;
+    }
+    Ok(())
 }
 
 fn cmd_prune(root: &std::path::Path, rest: &[String]) -> Res<()> {
@@ -737,7 +1038,7 @@ fn cmd_files(root: &std::path::Path, rest: &[String]) -> Res<()> {
 }
 
 fn cmd_completions(rest: &[String]) -> Res<()> {
-    let shell = rest.first().ok_or("usage: pakt completions <bash|zsh|fish>")?;
+    let shell = rest.first().ok_or("usage: pakt completions bash")?;
     print!("{}", complete::script(shell)?);
     Ok(())
 }

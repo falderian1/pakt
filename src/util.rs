@@ -87,6 +87,37 @@ pub fn run(cmd: &mut Command) -> Res<()> {
     }
 }
 
+/// Run a mutating pacman step, hiding its stdout on success unless
+/// PAKT_VERBOSE is truthy. On failure replay captured stdout so the
+/// reason is still visible.
+pub fn run_quiet(cmd: &mut Command) -> Res<()> {
+    let prog = format!("{:?}", cmd.get_program());
+    let verbose = env::var("PAKT_VERBOSE")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"))
+        .unwrap_or(false);
+    if verbose {
+        return run(cmd);
+    }
+    let output = cmd
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("cannot run {prog}: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !stdout.trim().is_empty() {
+            eprint!("{stdout}");
+            if !stdout.ends_with('\n') {
+                eprintln!();
+            }
+        }
+        Err(format!("{prog} failed ({})", output.status))
+    }
+}
+
 /// Run a command, capturing stdout. Stderr is inherited so pacman warnings stay visible.
 pub fn out(cmd: &mut Command) -> Res<String> {
     let prog = format!("{:?}", cmd.get_program());

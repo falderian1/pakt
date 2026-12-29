@@ -1,6 +1,6 @@
 //! Thin read/write layer over pacman (the authoritative Arch package manager).
 
-use crate::util::{out, privileged, run, Res};
+use crate::util::{out, privileged, run, run_quiet, Res};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -94,7 +94,7 @@ pub fn install(pkgs: &[String]) -> Res<()> {
     }
     let c = privileged("pacman", true);
     let mut c = c;
-    run(c.args(["-S", "--needed", "--noconfirm", "--"]).args(pkgs))
+    run_quiet(c.args(["-S", "--needed", "--noconfirm", "--"]).args(pkgs))
 }
 
 /// Remove packages with their unneeded dependencies and pacsave files.
@@ -103,7 +103,7 @@ pub fn remove(pkgs: &[String]) -> Res<()> {
         return Ok(());
     }
     let mut c = privileged("pacman", true);
-    run(c.args(["-Rns", "--noconfirm", "--"]).args(pkgs))
+    run_quiet(c.args(["-Rns", "--noconfirm", "--"]).args(pkgs))
 }
 
 /// Remove packages but keep everything else (`-R`, or `-Rdd` when downgrades follow).
@@ -113,7 +113,7 @@ pub fn remove_plain(pkgs: &[String], skip_depcheck: bool) -> Res<()> {
     }
     let mut c = privileged("pacman", true);
     let flag = if skip_depcheck { "-Rdd" } else { "-R" };
-    run(c.arg(flag).arg("--noconfirm").arg("--").args(pkgs))
+    run_quiet(c.arg(flag).arg("--noconfirm").arg("--").args(pkgs))
 }
 
 /// Install local package files (`pacman -U`).
@@ -122,7 +122,7 @@ pub fn install_files(paths: &[PathBuf]) -> Res<()> {
         return Ok(());
     }
     let mut c = privileged("pacman", true);
-    run(c.args(["-U", "--noconfirm", "--"]).args(paths))
+    run_quiet(c.args(["-U", "--noconfirm", "--"]).args(paths))
 }
 
 /// Mark packages as dependencies.
@@ -131,7 +131,7 @@ pub fn asdeps(pkgs: &[String]) -> Res<()> {
         return Ok(());
     }
     let mut c = privileged("pacman", true);
-    run(c.args(["-D", "--asdeps", "--"]).args(pkgs))
+    run_quiet(c.args(["-D", "--asdeps", "--"]).args(pkgs))
 }
 
 /// Return the subset of `deps` that is not satisfied by the installed system

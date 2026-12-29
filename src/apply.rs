@@ -48,18 +48,18 @@ pub fn make_plan(cfg: &Config, rebuild_local: bool) -> Res<Plan> {
     make_plan_impl(cfg, rebuild_local)
 }
 
-pub fn make_plan_impl(cfg: &Config, rebuild_local: bool) -> Res<Plan> {
-    let active = cfg.active()?;
-    let installed = pacman::installed()?;
-    let explicit = pacman::explicit()?;
-    let repo = pacman::repo_names()?;
-
+fn classify_tokens(
+    tokens: &[String],
+    installed: &BTreeMap<String, String>,
+    repo: &BTreeSet<String>,
+    rebuild_local: bool,
+) -> Res<(Vec<String>, Vec<(String, bool)>, Vec<(String, PathBuf, String)>, Vec<(String, String)>, BTreeSet<String>)> {
     let mut declared = BTreeSet::new();
     let mut missing_repo = Vec::new();
     let mut missing_aur = Vec::new();
     let mut missing_local = Vec::new();
     let mut pinned = Vec::new();
-    for tok in &active {
+    for tok in tokens {
         let name_owned;
         let sp;
         if let Some(lp) = config::local_path(tok) {
@@ -99,9 +99,33 @@ pub fn make_plan_impl(cfg: &Config, rebuild_local: bool) -> Res<Plan> {
     }
     missing_local.sort();
     pinned.sort();
+    Ok((missing_repo, missing_aur, missing_local, pinned, declared))
+}
+
+pub fn make_plan_impl(cfg: &Config, rebuild_local: bool) -> Res<Plan> {
+    let active = cfg.active()?;
+    let installed = pacman::installed()?;
+    let explicit = pacman::explicit()?;
+    let repo = pacman::repo_names()?;
+    let (missing_repo, missing_aur, missing_local, pinned, declared) =
+        classify_tokens(&active, &installed, &repo, rebuild_local)?;
     let extra: Vec<String> = explicit.into_iter().filter(|p| !declared.contains(p)).collect();
-    let _ = declared;
     Ok(Plan { missing_repo, missing_aur, missing_local, pinned, extra })
+}
+
+/// Plan only the explicitly selected package tokens (used by `pakt install`).
+pub fn make_selected_plan(tokens: &[String]) -> Res<Plan> {
+    let installed = pacman::installed()?;
+    let repo = pacman::repo_names()?;
+    let (missing_repo, missing_aur, missing_local, pinned, _) =
+        classify_tokens(tokens, &installed, &repo, false)?;
+    Ok(Plan {
+        missing_repo,
+        missing_aur,
+        missing_local,
+        pinned,
+        extra: Vec::new(),
+    })
 }
 
 fn print_installs(plan: &Plan) {
@@ -134,19 +158,32 @@ fn print_extra_hint(plan: &Plan) {
     }
 }
 
+fn print_curls(root: &Path, entries: &[crate::curl::Entry]) {
+    for e in entries {
+        println!(
+            "curl      {}  (isolated HOME: {})",
+            e.name,
+            crate::curl::home_dir(root, &e.name).display()
+        );
+    }
+}
+
 pub fn status(root: &Path) -> Res<()> {
     let cfg = load_config(root)?;
     let plan = make_plan(&cfg, false)?;
     let svc = systemd::plan(&cfg)?;
     let sh = shell::plan(&cfg)?;
+    let curls = crate::curl::pending(root)?;
     let clean = plan.missing_repo.is_empty()
         && plan.missing_aur.is_empty()
         && plan.missing_local.is_empty()
         && plan.pinned.is_empty()
         && plan.extra.is_empty()
+        && curls.is_empty()
         && !svc.dirty
         && !sh.dirty;
     print_installs(&plan);
+    print_curls(root, &curls);
     systemd::print_plan(&svc);
     if sh.dirty {
         println!("shell     {}", sh.summary());
@@ -277,11 +314,30 @@ pub fn apply(root: &Path, dry_run: bool, yes: bool, prune: bool) -> Res<()> {
     apply_opts(root, dry_run, yes, prune, false)
 }
 
+fn run_installs(root: &Path, plan: &Plan) -> Res<Vec<PathBuf>> {
+    if !plan.missing_repo.is_empty() {
+        pacman::install(&plan.missing_repo)?;
+    }
+    let mut built_archives: Vec<PathBuf> = Vec::new();
+    let mut visited = BTreeSet::new();
+    for (name, _) in &plan.missing_aur {
+        let built = aur::build_install(name, root, &mut visited)?;
+        built_archives.extend(built);
+    }
+    for (_name, dir, _ver) in &plan.missing_local {
+        let built = local::build_install(dir, root, &mut visited)?;
+        built_archives.extend(built);
+    }
+    install_pinned(root, &plan.pinned)?;
+    Ok(built_archives)
+}
+
 pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_local: bool) -> Res<()> {
     let cfg = load_config(root)?;
     let plan = make_plan(&cfg, rebuild_local)?;
     let svc = systemd::plan(&cfg)?;
     let sh = shell::plan(&cfg)?;
+    let curl_pending = crate::curl::pending(root)?;
     let installs = !plan.missing_repo.is_empty()
         || !plan.missing_aur.is_empty()
         || !plan.missing_local.is_empty()
@@ -289,7 +345,8 @@ pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_lo
     let removes = prune && !plan.extra.is_empty();
     let svc_dirty = svc.dirty;
     let sh_dirty = sh.dirty;
-    if !installs && !removes && !svc_dirty && !sh_dirty {
+    let curls = !curl_pending.is_empty();
+    if !installs && !removes && !svc_dirty && !sh_dirty && !curls {
         if !prune {
             print_extra_hint(&plan);
         }
@@ -297,6 +354,7 @@ pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_lo
         return Ok(());
     }
     print_installs(&plan);
+    print_curls(root, &curl_pending);
     if svc_dirty {
         systemd::print_plan(&svc);
     }
@@ -324,23 +382,11 @@ pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_lo
     }
     ensure_dirs(root)?;
 
+    crate::curl::snapshot(root)?;
     let before = State::capture()?;
     before.save(&root.join("state.prev"))?;
 
-    if !plan.missing_repo.is_empty() {
-        pacman::install(&plan.missing_repo)?;
-    }
-    let mut built_archives: Vec<PathBuf> = Vec::new();
-    let mut visited = BTreeSet::new();
-    for (name, _) in &plan.missing_aur {
-        let built = aur::build_install(name, root, &mut visited)?;
-        built_archives.extend(built);
-    }
-    for (_name, dir, _ver) in &plan.missing_local {
-        let built = local::build_install(dir, root, &mut visited)?;
-        built_archives.extend(built);
-    }
-    install_pinned(root, &plan.pinned)?;
+    let built_archives = run_installs(root, &plan)?;
     if removes {
         pacman::remove(&plan.extra)?;
     }
@@ -349,6 +395,10 @@ pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_lo
     }
     if sh_dirty {
         shell::apply(&cfg)?;
+    }
+    if curls {
+        let names: Vec<String> = curl_pending.iter().map(|e| e.name.clone()).collect();
+        crate::curl::run_named(root, &names)?;
     }
 
     let after = State::capture()?;
@@ -362,6 +412,95 @@ pub fn apply_opts(root: &Path, dry_run: bool, yes: bool, prune: bool, rebuild_lo
         .cloned()
         .collect();
     let _ = crate::info::suggest_optional_deps(&fresh);
+    println!("applied.");
+    Ok(())
+}
+
+/// `pakt install`: install only the named packages (and optional curl entries),
+/// leaving other declared packages alone. `pakt apply` still converges all.
+pub fn install_now(root: &Path, tokens: &[String], curls: &[crate::curl::Entry], yes: bool) -> Res<()> {
+    let cfg = load_config(root)?;
+    let plan = if tokens.is_empty() {
+        Plan {
+            missing_repo: Vec::new(),
+            missing_aur: Vec::new(),
+            missing_local: Vec::new(),
+            pinned: Vec::new(),
+            extra: Vec::new(),
+        }
+    } else {
+        make_selected_plan(tokens)?
+    };
+    let installs = !plan.missing_repo.is_empty()
+        || !plan.missing_aur.is_empty()
+        || !plan.missing_local.is_empty()
+        || !plan.pinned.is_empty();
+    let current_curls = crate::curl::load(root)?;
+    let mut fresh_curls: Vec<crate::curl::Entry> = Vec::new();
+    for e in curls {
+        let existing = current_curls.iter().find(|x| x.name == e.name);
+        let need = crate::curl::needs_install(root, e);
+        let same = existing
+            .map(|x| x.command == e.command && x.check == e.check)
+            .unwrap_or(false);
+        if !need && same {
+            continue;
+        }
+        let mut entry = e.clone();
+        if !need {
+            entry.installed = existing.map(|x| x.installed).unwrap_or(false);
+        }
+        fresh_curls.push(entry);
+    }
+    let curls = &fresh_curls;
+    if !installs && curls.is_empty() {
+        println!("in sync — nothing to install.");
+        return Ok(());
+    }
+    print_installs(&plan);
+    print_curls(root, curls);
+    if installs {
+        preflight::run_for_plan(root, &cfg, &plan, true, true)?;
+        let (free, footprint) = preflight::disk_report(root);
+        if let Some(f) = free {
+            println!("disk: {} free, pakt footprint {}", human(f), human(footprint));
+        } else {
+            println!("disk: free space unavailable, pakt footprint {}", human(footprint));
+        }
+    }
+    if !confirm("Apply?", yes) {
+        println!("aborted.");
+        return Ok(());
+    }
+    ensure_dirs(root)?;
+    crate::curl::snapshot(root)?;
+    if !curls.is_empty() {
+        let mut fresh: Vec<crate::curl::Entry> = curls.to_vec();
+        for e in &mut fresh {
+            e.installed = false;
+        }
+        crate::curl::upsert(root, &fresh)?;
+    }
+    if installs {
+        let before = State::capture()?;
+        before.save(&root.join("state.prev"))?;
+        let built_archives = run_installs(root, &plan)?;
+        let after = State::capture()?;
+        after.save(&root.join("state"))?;
+        record_after(root, &before, &after, &built_archives);
+        cleanup_build(root);
+        let fresh: Vec<String> = after
+            .packages
+            .keys()
+            .filter(|n| !before.packages.contains_key(*n))
+            .cloned()
+            .collect();
+        let _ = crate::info::suggest_optional_deps(&fresh);
+    }
+    if !curls.is_empty() {
+        let names: Vec<String> = curls.iter().map(|e| e.name.clone()).collect();
+        crate::curl::run_named(root, &names)?;
+    }
     println!("applied.");
     Ok(())
 }
@@ -434,6 +573,8 @@ pub fn update(root: &Path, dry_run: bool, yes: bool) -> Res<()> {
     }
     let svc = systemd::plan(&cfg)?;
     let sh = shell::plan(&cfg)?;
+    let curl_pending = crate::curl::pending(root)?;
+    let curls = !curl_pending.is_empty();
 
     println!("system upgrade: pacman -Syu");
     if !pinned_ignore.is_empty() {
@@ -446,6 +587,7 @@ pub fn update(root: &Path, dry_run: bool, yes: bool) -> Res<()> {
         }
     }
     print_installs(&plan);
+    print_curls(root, &curl_pending);
     for (n, o, nw) in &aur_upgrades {
         println!("upgrade   {n} {o} -> {nw} (AUR)");
     }
@@ -476,6 +618,7 @@ pub fn update(root: &Path, dry_run: bool, yes: bool) -> Res<()> {
         return Ok(());
     }
     ensure_dirs(root)?;
+    crate::curl::snapshot(root)?;
     let before = State::capture()?;
     before.save(&root.join("state.prev"))?;
 
@@ -500,6 +643,10 @@ pub fn update(root: &Path, dry_run: bool, yes: bool) -> Res<()> {
     }
     if sh.dirty {
         shell::apply(&cfg)?;
+    }
+    if curls {
+        let names: Vec<String> = curl_pending.iter().map(|e| e.name.clone()).collect();
+        crate::curl::run_named(root, &names)?;
     }
     let after = State::capture()?;
     after.save(&root.join("state"))?;
@@ -676,28 +823,33 @@ pub fn prune(root: &Path, dry_run: bool, yes: bool) -> Res<()> {
     Ok(())
 }
 
-/// Undo the last apply using `state.prev`.
+/// Undo the last apply/install using `state.prev` and `curl.state.prev`.
 pub fn rollback(root: &Path, yes: bool) -> Res<()> {
     let prev_path = root.join("state.prev");
-    if !prev_path.exists() {
-        return Err("nothing to roll back (no state.prev)".into());
-    }
-    let prev = State::load(&prev_path)?;
-    let now = State::capture()?;
+    let has_pkg_prev = prev_path.exists();
+    let curl_plan = crate::curl::rollback_plan(root)?;
 
-    // Packages that appeared since the snapshot.
-    let mut added: Vec<String> = now.packages.keys().filter(|n| !prev.packages.contains_key(*n)).cloned().collect();
-    added.sort();
-
-    // Packages whose version differs, or that disappeared.
+    let mut added: Vec<String> = Vec::new();
     let mut changed: Vec<(String, String)> = Vec::new();
-    for (name, p) in &prev.packages {
-        match now.packages.get(name) {
-            Some(cur) if cur.version == p.version => {}
-            _ => changed.push((name.clone(), p.version.clone())),
+    let mut prev_packages: BTreeMap<String, crate::state::Pkg> = BTreeMap::new();
+    if has_pkg_prev {
+        let prev = State::load(&prev_path)?;
+        let now = State::capture()?;
+
+        // Packages that appeared since the snapshot.
+        added = now.packages.keys().filter(|n| !prev.packages.contains_key(*n)).cloned().collect();
+        added.sort();
+
+        // Packages whose version differs, or that disappeared.
+        for (name, p) in &prev.packages {
+            match now.packages.get(name) {
+                Some(cur) if cur.version == p.version => {}
+                _ => changed.push((name.clone(), p.version.clone())),
+            }
         }
+        changed.sort();
+        prev_packages = prev.packages;
     }
-    changed.sort();
 
     // Locate old archives: own store first, then pacman's cache.
     let mut restore: Vec<(String, String, PathBuf)> = Vec::new();
@@ -709,9 +861,13 @@ pub fn rollback(root: &Path, yes: bool) -> Res<()> {
         }
     }
 
+    let curl_undo = curl_plan.as_ref().map(|p| p.undo.as_slice()).unwrap_or(&[]);
     println!("rollback plan:");
     for n in &added {
         println!("  remove   {n}");
+    }
+    for e in curl_undo {
+        println!("  remove   {}  (curl dir auto-removed)", e.name);
     }
     if lost.is_empty() {
         for (name, ver, _) in &restore {
@@ -721,7 +877,7 @@ pub fn rollback(root: &Path, yes: bool) -> Res<()> {
         println!("  warning: missing archives (no versions will be changed): {}", lost.join(", "));
         restore.clear();
     }
-    if added.is_empty() && restore.is_empty() {
+    if added.is_empty() && restore.is_empty() && curl_undo.is_empty() {
         return Err("nothing that can be rolled back".into());
     }
     if !confirm("Roll back?", yes) {
@@ -737,14 +893,19 @@ pub fn rollback(root: &Path, yes: bool) -> Res<()> {
         pacman::install_files(&paths).map_err(|e| format!("{e}; repair with: sudo pacman -Syu"))?;
         let asdeps: Vec<String> = restore
             .iter()
-            .filter(|(n, _, _)| prev.packages.get(n).map(|p| !p.explicit).unwrap_or(false))
+            .filter(|(n, _, _)| prev_packages.get(n).map(|p| !p.explicit).unwrap_or(false))
             .map(|(n, _, _)| n.clone())
             .collect();
         pacman::asdeps(&asdeps)?;
     }
+    if let Some(plan) = &curl_plan {
+        crate::curl::rollback_apply(root, plan)?;
+    }
 
-    fs::remove_file(&prev_path).map_err(|e| format!("cannot remove state.prev: {e}"))?;
-    State::capture()?.save(&root.join("state"))?;
+    if has_pkg_prev {
+        fs::remove_file(&prev_path).map_err(|e| format!("cannot remove state.prev: {e}"))?;
+        State::capture()?.save(&root.join("state"))?;
+    }
     println!("rolled back.");
     Ok(())
 }

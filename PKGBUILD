@@ -22,8 +22,4 @@ package() {
 
   install -d "$pkgdir/usr/share/bash-completion/completions"
   "$startdir/target/release/pakt" completions bash > "$pkgdir/usr/share/bash-completion/completions/pakt"
-  install -d "$pkgdir/usr/share/zsh/site-functions"
-  "$startdir/target/release/pakt" completions zsh > "$pkgdir/usr/share/zsh/site-functions/_pakt"
-  install -d "$pkgdir/usr/share/fish/vendor_completions.d"
-  "$startdir/target/release/pakt" completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/pakt.fish"
 }

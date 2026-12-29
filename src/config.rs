@@ -64,6 +64,7 @@ impl Config {
         let mut services: Vec<ServiceSpec> = Vec::new();
         let mut aliases: Vec<(String, String)> = Vec::new();
         let mut bashrc: Vec<String> = Vec::new();
+        let mut bashrc_depth: i32 = 0;
 
         #[derive(Clone)]
         enum St {
@@ -129,11 +130,12 @@ impl Config {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if trimmed == "}" {
+                    if trimmed == "}" && bashrc_depth == 0 {
                         st = St::Top;
                         continue;
                     }
-                    bashrc.push(trimmed.to_string());
+                    bashrc_depth = (bashrc_depth + brace_delta(trimmed)).max(0);
+                    bashrc.push(raw.trim_end().to_string());
                     let _ = open;
                     continue;
                 }
@@ -432,6 +434,57 @@ fn valid_unit(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '_' | '.' | ':' | '-'))
+}
+
+/// Net `{`/`}` balance of a bashrc line, ignoring braces inside
+/// quotes and `#` comments (a `#` at a word boundary).
+fn brace_delta(line: &str) -> i32 {
+    let mut d = 0;
+    let mut sq = false;
+    let mut dq = false;
+    let mut escaped = false;
+    let mut word_start = true;
+    for c in line.chars() {
+        if escaped {
+            escaped = false;
+            word_start = false;
+            continue;
+        }
+        if sq {
+            if c == '\'' {
+                sq = false;
+            }
+            word_start = false;
+            continue;
+        }
+        if dq {
+            match c {
+                '\\' => escaped = true,
+                '"' => dq = false,
+                _ => {}
+            }
+            word_start = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            word_start = false;
+            continue;
+        }
+        if c == '#' && word_start {
+            break;
+        }
+        match c {
+            '\'' => sq = true,
+            '"' => dq = true,
+            '{' => d += 1,
+            '}' => d -= 1,
+            _ => {}
+        }
+        word_start =
+            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}');
+    }
+    d
 }
 
 fn parse_alias_line(line: &str) -> Result<(String, String), String> {
@@ -1099,10 +1152,31 @@ group aur {
         assert_eq!(c.services[1].action, ServiceAction::Disable);
         assert_eq!(c.services[2].action, ServiceAction::Mask);
         assert_eq!(c.aliases, vec![("ll".into(), "ls -l".into()), ("gs".into(), "git status".into())]);
-        assert_eq!(c.bashrc, vec!["export EDITOR=helix", "alias_room=$(echo hi)"]);
+        assert_eq!(c.bashrc, vec!["  export EDITOR=helix", "  alias_room=$(echo hi)"]);
         assert!(Config::parse("services {\n enable\n}\n").is_err());
         assert!(Config::parse("services {\n start foo\n}\n").is_err());
         assert!(Config::parse("aliases {\n not-an-alias\n}\n").is_err());
+    }
+
+    #[test]
+    fn bashrc_functions_do_not_close_block() {
+        let src = "bashrc {\nfoo() {\n  echo hi\n}\n# }\nbar() {\n  echo \"}\"\n}\nexport PATH=\"$HOME/.bun/bin:$PATH\"\n}\nservices {\n  enable docker.service\n}\n";
+        let c = Config::parse(src).unwrap();
+        assert_eq!(
+            c.bashrc,
+            vec![
+                "foo() {",
+                "  echo hi",
+                "}",
+                "# }",
+                "bar() {",
+                "  echo \"}\"",
+                "}",
+                "export PATH=\"$HOME/.bun/bin:$PATH\"",
+            ]
+        );
+        assert_eq!(c.services.len(), 1);
+        assert_eq!(c.services[0].unit, "docker.service");
     }
 
     #[test]

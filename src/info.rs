@@ -589,6 +589,17 @@ fn parse_list_opts(rest: &[String]) -> Res<ListOpts> {
 /// `pakt list [--all] [--repo|--aur|--local] [--updates] [--missing] [--pinned]`
 /// `          [--sort KEY] [--reverse] [--limit N] [--filter TEXT] [--tsv]`
 pub fn list(root: &Path, rest: &[String]) -> Res<()> {
+    // `--sort help` prints the valid keys and exits cleanly.
+    for w in rest.windows(2) {
+        if w[0] == "--sort" && w[1] == "help" {
+            println!("sort keys: name, src, size, installed, latest, updated, group, update");
+            return Ok(());
+        }
+    }
+    if rest.iter().any(|a| a == "--sort=help") {
+        println!("sort keys: name, src, size, installed, latest, updated, group, update");
+        return Ok(());
+    }
     let o = parse_list_opts(rest)?;
     let mut data = gather(root, o.all)?;
     let rows_all = std::mem::take(&mut data.rows);
