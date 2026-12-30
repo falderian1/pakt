@@ -4,7 +4,8 @@ Tiny declarative package-set manager for Arch Linux. `pacman` stays authoritativ
 pakt only reads your config, diffs it against the installed system, and calls
 `pacman` / `makepkg` / `systemctl --user`.
 
-Single Python 3 script (`pakt`), one config file (`~/.pakt/pakt.conf`).
+Thin Python 3 entrypoint (`pakt`) with its modules in `paktlib/`, one config file
+(`~/.pakt/pakt.conf`).
 
 ## Config
 
@@ -133,7 +134,8 @@ Root defaults to `~/.pakt` (override with `--root DIR` or `PAKT_ROOT`).
 cd ~/Projects/ai-apps/pakt && makepkg -si
 ```
 
-`pakt` is `arch=(any)`, `depends=(pacman python)`, no build step.
+`pakt` is `arch=(any)`, `depends=(pacman python)`, no build step. The package
+installs the `pakt` launcher plus `paktlib/` under `/usr/lib/pakt/`.
 
 ## Notes / limits
 

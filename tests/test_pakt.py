@@ -21,11 +21,19 @@ PAKT = HERE / "pakt"
 
 def load_pakt_module() -> Any:
     """Import the ``pakt`` script as a module for unit-level tests."""
+    import sys
+
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    for name in list(sys.modules):
+        if name == "paktlib" or name.startswith("paktlib."):
+            del sys.modules[name]
     loader = importlib.machinery.SourceFileLoader("paktmod", str(PAKT))
     spec = importlib.util.spec_from_loader("paktmod", loader)
     if spec is None:
         raise RuntimeError("cannot create import spec for pakt")
     module = importlib.util.module_from_spec(spec)
+    sys.modules["paktmod"] = module
     loader.exec_module(module)
     return module
 
