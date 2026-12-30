@@ -1,21 +1,30 @@
+# Maintainer: local build
+# Prebuilt package: installs the GitHub release archive built by GitHub Actions.
+# Source build recipe lives in PKGBUILD.source:
+#
+#   makepkg -si -p PKGBUILD.source
+
 pkgname=pakt
 pkgver=0.2.0
-pkgrel=1
-pkgdesc='Tiny declarative package-set manager for Arch Linux (pacman stays authoritative)'
+pkgrel=2
+pkgdesc='Tiny declarative package-set manager for Arch Linux (pacman stays authoritative) (prebuilt)'
 arch=('any')
-url='https://localhost/pakt'
+url='https://github.com/falderian1/pakt'
 license=('MIT')
 depends=('pacman' 'python')
 install=pakt.install
-source=()
-sha256sums=()
+options=('!strip' '!debug')
+
+_asset="pakt-$pkgver-any.tar.gz"
+_url="https://github.com/falderian1/pakt/releases/download/v$pkgver"
+source=("$_url/$_asset" "$_url/$_asset.sha256")
+sha256sums=('SKIP' 'SKIP')
+
+prepare() {
+  cd "$srcdir"
+  sha256sum -c "$_asset.sha256"
+}
 
 package() {
-  install -Dm755 "$startdir/pakt" "$pkgdir/usr/bin/pakt"
-  install -Dm644 "$startdir/README.md" "$pkgdir/usr/share/doc/pakt/README.md"
-  install -Dm644 "$startdir/docs/pakt-cheatsheet.html" \
-    "$pkgdir/usr/share/doc/pakt/pakt-cheatsheet.html"
-
-  install -d "$pkgdir/usr/share/bash-completion/completions"
-  python3 "$startdir/pakt" completions bash > "$pkgdir/usr/share/bash-completion/completions/pakt"
+  cp -a "$srcdir/${_asset%.tar.gz}/." "$pkgdir/"
 }

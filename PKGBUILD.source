@@ -10,6 +10,10 @@ install=pakt.install
 source=()
 sha256sums=()
 
+if [[ -z ${BUILDDIR:-} || $BUILDDIR == "$startdir" ]]; then
+  BUILDDIR="$startdir/target/makepkg"
+fi
+
 package() {
   install -Dm755 "$startdir/pakt" "$pkgdir/usr/bin/pakt"
   install -d "$pkgdir/usr/lib/pakt"
