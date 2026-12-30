@@ -4,7 +4,7 @@ from .. import core as _core
 from .. import ui
 from ..args import parse_args
 from ..config import load_config
-from ..tokens import local_dir, tok_base, token_key
+from ..tokens import local_dir, looks_like_bin, tok_base, token_key
 
 
 def cmd_list(args):
@@ -33,6 +33,8 @@ def cmd_list(args):
             seen.add(base)
             if local_dir(tok):
                 src = "local"
+            elif looks_like_bin(tok):
+                src = "bin"
             elif tok.startswith("aur:") or base not in repos:
                 src = "aur"
             else:

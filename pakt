@@ -14,7 +14,6 @@ Config: ~/.pakt/pakt.conf (brace DSL, no quotes):
     }
 """
 
-import os
 import signal
 import sys
 from pathlib import Path
@@ -26,7 +25,7 @@ for _lib in (_HERE, _HERE.parent / "lib" / "pakt", Path("/usr/lib/pakt")):
 
 from paktlib import api as _api
 from paktlib import core as _core
-from paktlib.cli import HELP, SUBHELP, main
+from paktlib.cli import main
 
 _core.PROGRAM_DIR = _HERE
 _mod = sys.modules.get(__name__)

@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -59,9 +58,6 @@ def green(t):
 
 def yellow(t):
     return c(t, "33")
-
-def blue(t):
-    return c(t, "34")
 
 def cyan(t):
     return c(t, "36")

@@ -6,6 +6,7 @@ import sys
 from . import core as _core
 from .tokens import (
     local_dir,
+    looks_like_bin,
     pkg_name,
     quick_local_name,
     spec,
@@ -320,7 +321,7 @@ def load_config():
         text = _core.CONF.read_text()
     except OSError as e:
         _core.die(f"cannot read {_core.CONF}: {e}")
-    cfg, errors, warnings = parse_config(text)
+    cfg, errors, _ = parse_config(text)
     if errors:
         for line, msg in errors:
             print(f"line {line}: {msg}" if line else msg, file=sys.stderr)
@@ -499,6 +500,8 @@ def edit_remove(src, targets):
 
 def edit_pin(src, name, version):
     def transform(tok):
+        if looks_like_bin(tok):
+            return tok
         forced, base, _ = spec(tok)
         if base != name:
             return tok

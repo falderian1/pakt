@@ -175,7 +175,7 @@ def cmd_edit(args):
     if rc != 0:
         restore("editor failed — previous config restored")
     try:
-        cfg, errors, _ = parse_config(_core.CONF.read_text())
+        _, errors, _ = parse_config(_core.CONF.read_text())
     except OSError as e:
         restore(f"cannot read config after edit: {e}")
     if errors:

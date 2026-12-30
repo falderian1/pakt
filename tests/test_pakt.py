@@ -97,7 +97,7 @@ case $1 in
       case $f in -*) continue ;; esac
       b=$(basename "$f")
       name=${b%%-[0-9]*}
-      ver=$(echo "$b" | sed -E 's/^.*-([0-9][^-]*)-[^-]+-[^-]+\.pkg\.tar\..*$/\1/')
+      ver=$(echo "$b" | sed -E 's/^.*-([0-9][^-]*)-([^-]+)-[^-]+\.pkg\.tar\..*$/\1-\2/')
       grep -v "^$name " "$S/installed" >"$S/i.tmp" 2>/dev/null || true
       echo "$name $ver" >>"$S/i.tmp"; mv "$S/i.tmp" "$S/installed"
       grep -qxF "$name" "$S/explicit" || echo "$name" >>"$S/explicit"
@@ -740,6 +740,76 @@ class PaktTest(unittest.TestCase):
         e = m.c_env()
         self.assertEqual(e["LC_ALL"], "C")
         self.assertEqual(e["LANG"], "C")
+
+    def test_bin_token_downloads_and_installs_prebuilt_package(self):
+        import hashlib
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        archive = b"fake pkg archive"
+        assets = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = assets.get(self.path)
+                if body is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        def publish(ver):
+            name = f"bin-demo-{ver}-1-x86_64.pkg.tar.zst"
+            assets[f"/{name}"] = archive
+            manifest = {
+                "pkgname": "bin-demo",
+                "pkgver": ver,
+                "pkgrel": "1",
+                "arch": "x86_64",
+                "url": f"{base}/{name}",
+                "sha256": hashlib.sha256(archive).hexdigest(),
+            }
+            assets["/bin-demo.json"] = json.dumps(manifest).encode()
+
+        try:
+            publish("1.0")
+            self.root.mkdir(parents=True, exist_ok=True)
+            (self.root / "pakt.conf").write_text("use { base }\ngroup base {\n}\n")
+            tok = f"bin:{base}/bin-demo.json"
+            p = self.pakt("add", "-y", tok)
+            self.assertIn("install (bin):", p.stdout)
+            self.assertIn("bin-demo 1.0", p.stdout)
+            self.assertIn(tok, self.conf())
+            calls = self.calls()
+            self.assertIn("pacman -U --noconfirm", calls)
+            self.assertNotIn("makepkg", calls)
+            self.assertIn("bin-demo 1.0", (self.state / "installed").read_text())
+            p = self.pakt("apply", "-y")
+            self.assertIn("up to date", p.stdout)
+            self.assertEqual(self.calls().count("pacman -U --noconfirm"), 1)
+            publish("1.1")
+            p = self.pakt("apply", "-y")
+            self.assertIn("refresh   bin-demo 1.1", p.stdout)
+            self.assertIn("bin: downloading bin-demo 1.1", p.stdout)
+            self.assertIn("bin-demo 1.1", (self.state / "installed").read_text())
+            self.pakt("remove", "-y", "bin-demo")
+            self.assertNotIn("bin-demo", self.conf())
+            self.assertIn("pacman -Rns --noconfirm -- bin-demo", self.calls())
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_local_version_literal_only(self):
         m = load_pakt_module()

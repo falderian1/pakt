@@ -4,6 +4,7 @@ import os
 import shutil
 from pathlib import Path
 
+from . import binpkg
 from . import core as _core
 from . import remotes
 from . import state as _state
@@ -74,8 +75,10 @@ def install_local(tok):
 def run_plan(p, cfg):
     if p.repo:
         _core.run_priv(["pacman", "-S", "--needed", "--noconfirm", "--"] + p.repo)
-    for name, ver, arch in p.pinned:
+    for _name, _ver, arch in p.pinned:
         _state.install_archive(arch)
+    for _tok, info in p.bin:
+        _state.install_archive(binpkg.download(info))
     for name in p.aur:
         install_aur(name)
     for tok in p.local:

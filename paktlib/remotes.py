@@ -4,8 +4,9 @@ import os
 import shutil
 from pathlib import Path
 
+from . import binpkg
 from . import core as _core
-from .tokens import local_dir, looks_like_git_url, remote_name_for_url
+from .tokens import local_dir, looks_like_bin, looks_like_git_url, remote_name_for_url
 
 
 def is_remote_path(path):
@@ -71,6 +72,12 @@ def ensure_remote(tok):
 def refresh_remote(tokens):
     """Update pakt-managed remote PKGBUILD clones (`local:` under <root>/remote)."""
     for tok in tokens:
+        if looks_like_bin(tok):
+            try:
+                binpkg.refresh(tok)
+            except (RuntimeError, OSError, ValueError) as e:
+                _core.warn(f"cannot refresh bin package {tok[4:]}: {e}")
+            continue
         lp = local_dir(tok)
         if lp is None or not is_remote_path(lp):
             continue

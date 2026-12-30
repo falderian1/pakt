@@ -11,7 +11,7 @@ def format_config(src, width=88):
     `bashrc {}` stays verbatim (shell functions are never reflowed).
     Returns (text, errors).
     """
-    cfg, errors, _ = parse_config(src)
+    _, errors, _ = parse_config(src)
     if errors:
         return None, errors
     lines = src.splitlines()

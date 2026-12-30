@@ -1,9 +1,10 @@
 """Package planning and user-level service reconciliation."""
 
+from . import binpkg
 from . import core as _core
 from . import remotes
 from . import state as _state
-from .tokens import local_dir, local_version, tok_base, tok_ver
+from .tokens import local_dir, local_version, looks_like_bin, tok_base, tok_ver
 
 
 class Plan:
@@ -11,13 +12,14 @@ class Plan:
         self.repo = []
         self.aur = []
         self.local = []
+        self.bin = []
         self.pinned = []
         self.pinned_nosrc = []
         self.extra = []
         self.declared = set()
 
     def empty(self):
-        return not (self.repo or self.aur or self.local or self.pinned or self.pinned_nosrc)
+        return not (self.repo or self.aur or self.local or self.bin or self.pinned or self.pinned_nosrc)
 
 def make_plan(cfg, rebuild_local=False, refresh=False):
     tokens = cfg.active()
@@ -27,6 +29,13 @@ def make_plan(cfg, rebuild_local=False, refresh=False):
     repos = None
     p = Plan()
     for tok in tokens:
+        if looks_like_bin(tok):
+            info = binpkg.load(tok)
+            base = info["pkgname"]
+            p.declared.add(base)
+            if base not in inst or rebuild_local or inst.get(base) != info["version"]:
+                p.bin.append((tok, info))
+            continue
         remotes.ensure_remote(tok)
         base = tok_base(tok)
         p.declared.add(base)
@@ -117,6 +126,10 @@ def print_plan(p, repo_info=None):
         print(_core.bold("install (local):"))
         for t in p.local:
             print(" ", t)
+    if p.bin:
+        print(_core.bold("install (bin):"))
+        for _t, info in p.bin:
+            print(f"  {info['pkgname']} {info['version']}")
     if p.pinned:
         print(_core.bold("install (pinned):"))
         for n, v, _ in p.pinned:
@@ -160,7 +173,7 @@ def aur_upgrade_plan(cfg, inst, repos):
     """Installed active AUR packages with a newer version upstream."""
     names = []
     for tok in cfg.active():
-        if local_dir(tok) is not None or tok_ver(tok) is not None:
+        if local_dir(tok) is not None or looks_like_bin(tok) or tok_ver(tok) is not None:
             continue
         name = tok_base(tok)
         if name not in inst:

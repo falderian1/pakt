@@ -47,9 +47,12 @@ bashrc {
 
 - `use { ... }` — groups applied by `pakt apply`.
 - `group NAME { ... }` — package tokens: `name`, `aur:name`, `name=version`,
-  `local:<PKGBUILD dir>`, or a git PKGBUILD repo URL (`https://…`, `ssh://…`,
-  `git@host:…`) — cloned/updated at `<root>/remote/<repo>` like `pakt add <url>` does.
-  A name not in the sync repos is treated as AUR.
+  `local:<PKGBUILD dir>`, a git PKGBUILD repo URL (`https://…`, `ssh://…`,
+  `git@host:…`) — cloned/updated at `<root>/remote/<repo>` like `pakt add <url>` does —
+  or `bin:<manifest-url>` for a prebuilt `.pkg.tar.zst` (no compile on host; pakt
+  verifies sha256 and runs `pacman -U`). A name not in the sync repos is treated as AUR.
+  Bin manifest JSON: `pkgname`, `pkgver`, `pkgrel`, `arch`, `url`, `sha256`;
+  CI publishes it as `<repo>.json` in the release. `apply` refreshes the manifest.
 - `services { enable|disable|mask|unmask UNIT }` — user units.
 - `aliases { name=value }` and `bashrc { ... }` — raw shell, written to
   `~/.pakt/pakt.bashrc`. Add one line to your own `~/.bashrc`:
@@ -103,6 +106,9 @@ Root defaults to `~/.pakt` (override with `--root DIR` or `PAKT_ROOT`).
   works and means the same package). `apply` / `upgrade` / repeated `add` run `git pull --ff-only` in that
   clone first, so a new `pkgver-pkgrel` triggers a rebuild. `remove <git-url>` resolves the
   same name. Manage the git remote like any other repo; pakt never force-pushes anything.
+- `add bin:<manifest-url>` records a prebuilt package token and installs it with
+  `pacman -U`; `apply`/`upgrade` refresh its JSON manifest and compare the installed
+  version. No PKGBUILD or compiler is needed on the host.
 - `add` resolves each argument in a fixed order: `local:<dir>` token → https/ssh git URL
   → path or directory containing a PKGBUILD → bare package name (installed → repo →
   AUR → picker). `--path DIR` is always local and has no name fallback. Fallbacks:

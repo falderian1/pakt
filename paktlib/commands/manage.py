@@ -1,6 +1,5 @@
 """Lifecycle commands: init, status, apply, upgrade, rollback, clean, doctor."""
 
-import os
 import shutil
 import sys
 
@@ -18,7 +17,7 @@ from ..plan import (
 )
 from ..shell import bashrc_imports, shell_apply, shell_hint, shell_pending
 from ..state import find_archive, load_state_file, save_state, snapshot_state
-from ..tokens import token_key, tok_ver
+from ..tokens import looks_like_bin, token_key, tok_ver
 
 
 INIT_SAMPLE = """\
@@ -44,6 +43,9 @@ group base {
 
 # Local PKGBUILD directories:
 #   local:~/Projects/ai-apps/pakt
+
+# Prebuilt package manifests (no compile on host):
+#   bin:https://github.com/OWNER/REPO/releases/latest/download/REPO.json
 
 # Optional per-user extras, rendered to ~/.pakt/pakt.bashrc
 # (add this one line to your ~/.bashrc: . ~/.pakt/pakt.bashrc):
@@ -252,7 +254,14 @@ def cmd_upgrade(args):
     yes = opts["yes"]
     check = opts["check"]
     cfg = load_config()
-    pinned = sorted({token_key(t) for u, _ in cfg.uses for t in cfg.groups.get(u, []) if tok_ver(t)})
+    pinned = sorted(
+        {
+            token_key(t)
+            for u, _ in cfg.uses
+            for t in cfg.groups.get(u, [])
+            if not looks_like_bin(t) and tok_ver(t)
+        }
+    )
     inst = _core.installed()
     repos = _core.repo_names()
     if check:

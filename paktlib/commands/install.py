@@ -5,6 +5,7 @@ import sys
 import urllib.parse
 from pathlib import Path
 
+from .. import binpkg
 from .. import core as _core
 from .. import plan
 from .. import remotes
@@ -16,6 +17,7 @@ from ..packages import run_plan
 from ..tokens import (
     local_dir,
     local_version,
+    looks_like_bin,
     looks_like_git_url,
     pkg_name,
     quick_local_name,
@@ -166,6 +168,8 @@ def resolve_install_tokens(tokens):
     for idx, tok in enumerate(tokens):
         if local_dir(tok) is not None:
             continue
+        if looks_like_bin(tok):
+            continue
         forced, name, _ver = spec(tok)
         if name in inst:
             continue
@@ -210,6 +214,13 @@ def plan_selected_tokens(tokens, rebuild_local=False, refresh=False):
     repos = None
     p = plan.Plan()
     for tok in tokens:
+        if looks_like_bin(tok):
+            info = binpkg.load(tok)
+            base = info["pkgname"]
+            p.declared.add(base)
+            if base not in inst or rebuild_local or inst.get(base) != info["version"]:
+                p.bin.append((tok, info))
+            continue
         remotes.ensure_remote(tok)
         base = tok_base(tok)
         p.declared.add(base)
@@ -269,6 +280,12 @@ def resolve_add_arg(raw):
         if not (d / "PKGBUILD").is_file():
             _core.die(f"no PKGBUILD in {raw[6:]}")
         return "local:" + str(d.resolve())
+    if looks_like_bin(raw):
+        msg = validate_pkg(raw)
+        if msg:
+            _core.die(f"invalid bin package '{raw}': {msg}")
+        binpkg.load(raw)
+        return raw
     if looks_like_git_url(raw):
         # Cloned now, so the PKGBUILD is there and a bad URL fails at once; the config
         # keeps the URL, which pakt resolves to <root>/remote/<name> itself.
@@ -381,6 +398,8 @@ def cmd_install(args):
 
 def normalize_uninstall_target(arg):
     """Real package name from `pakt remove` args (name, aur:x, x=ver, dir, URL or local:)."""
+    if looks_like_bin(arg):
+        return pkg_name(arg)
     if looks_like_git_url(arg):
         d = _core.ROOT / "remote" / remote_name_for_url(arg)
         return quick_local_name(str(d))

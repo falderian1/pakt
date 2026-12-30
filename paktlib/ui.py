@@ -2,7 +2,6 @@
 
 import re
 import shutil
-import sys
 import urllib.parse
 
 from . import core as _core
@@ -30,14 +29,6 @@ def human_age(ts):
     if d < 86400 * 365:
         return f"{d // 86400 // 30}mo"
     return f"{d // 86400 // 365}y"
-
-def pad(text, width):
-    """Left-justify by visible width (ignores ANSI codes)."""
-    visible = len(re.sub(r"\x1b\[[0-9;]*m", "", text))
-    return text + " " * max(0, width - visible)
-
-def vlen(text):
-    return len(re.sub(r"\x1b\[[0-9;]*m", "", text))
 
 def term_width(default=100):
     try:

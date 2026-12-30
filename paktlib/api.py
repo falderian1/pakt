@@ -3,6 +3,7 @@
 import types
 
 from . import args
+from . import binpkg
 from . import cli
 from . import config
 from . import core
@@ -23,6 +24,7 @@ from .commands import query
 _MODULES = (
     core,
     tokens,
+    binpkg,
     config,
     formatting,
     shell,

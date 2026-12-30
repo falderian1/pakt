@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 
+from . import binpkg as _binpkg
 from . import core as _core
 
 
@@ -12,7 +13,15 @@ def split_aur(tok):
         return True, tok[4:]
     return False, tok
 
+def looks_like_bin(tok):
+    return _binpkg.looks_like_bin(tok)
+
+def bin_url(tok):
+    return _binpkg.manifest_url(tok)
+
 def spec(tok):
+    if looks_like_bin(tok):
+        return False, tok, None
     forced, rest = split_aur(tok)
     if "=" in rest:
         name, ver = rest.split("=", 1)
@@ -20,6 +29,8 @@ def spec(tok):
     return forced, rest, None
 
 def pkg_name(tok):
+    if looks_like_bin(tok):
+        return _binpkg.load(tok)["pkgname"]
     if looks_like_git_url(tok):
         d = _core.ROOT / "remote" / remote_name_for_url(tok)
         return quick_local_name(str(d)) if (d / "PKGBUILD").is_file() else remote_name_for_url(tok)
@@ -39,6 +50,8 @@ def local_dir(tok):
 
 def token_key(tok):
     # A git URL and the `local:` clone it resolves to are the same package.
+    if looks_like_bin(tok):
+        return tok
     if looks_like_git_url(tok):
         return "local:" + local_dir(tok)
     return tok if local_path(tok) is not None else pkg_name(tok)
@@ -51,6 +64,13 @@ def validate_pkg(tok):
     """Return an error message or None."""
     if not tok:
         return "empty package name"
+    if looks_like_bin(tok):
+        url = bin_url(tok)
+        if not url:
+            return "missing manifest URL after 'bin:'"
+        if not _binpkg.valid_url(url):
+            return f"invalid bin manifest URL '{url}': expected https://"
+        return None
     if looks_like_git_url(tok):
         return None
     lp = local_path(tok)
@@ -62,7 +82,7 @@ def validate_pkg(tok):
         if not all(c.isascii() and (c.isalnum() or c in "/~._+-") for c in lp):
             return f"invalid local package path '{lp}': bad character"
         return None
-    forced, rest = split_aur(tok)
+    _, rest = split_aur(tok)
     if not rest:
         return "missing package name after 'aur:'"
     if rest.count("=") > 1:
@@ -138,6 +158,8 @@ def tok_base(tok):
     return pkg_name(tok)
 
 def tok_ver(tok):
+    if looks_like_bin(tok):
+        return None
     return spec(tok)[2]
 
 def dep_base(dep):
