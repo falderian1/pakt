@@ -13,3 +13,6 @@ target/
 
 # Local / temporary config that should stay personal
 .local/
+# Python caches
+__pycache__/
+*.pyc

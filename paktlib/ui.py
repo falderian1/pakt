@@ -8,6 +8,7 @@ from . import core as _core
 
 
 def aur_search(terms):
+    _core.log(f"searching AUR for: {' '.join(terms)}")
     q = urllib.parse.quote("+".join(terms), safe="")
     data = _core.aur_rpc(f"https://aur.archlinux.org/rpc/v5/search/{q}?by=name-desc")
     if data is None:

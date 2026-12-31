@@ -117,12 +117,14 @@ def cmd_apply(args):
     if not _core.confirm("Apply?", yes):
         print("aborted.")
         return
+    _core.log("applying changes")
     snapshot_state()
     run_plan(p, cfg)
     shell_apply(cfg)
     if (cfg.aliases or cfg.bashrc) and not bashrc_imports():
         print(_core.bold("shell:"), shell_hint())
     if prune and p.extra:
+        _core.log(f"prune: removing {' '.join(p.extra)}")
         _core.run_priv(["pacman", "-Rns", "--noconfirm", "--"] + p.extra)
     save_state()
     print("done")
@@ -289,7 +291,9 @@ def cmd_upgrade(args):
         print("aborted.")
         return
     snapshot_state()
+    _core.log("upgrade: running pacman -Syu")
     _core.run_priv(cmd)
+    _core.log("upgrade: reconciling declared packages")
     repos = _core.repo_names()
     inst = _core.installed()
     p = make_plan(cfg, refresh=True)

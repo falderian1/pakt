@@ -23,8 +23,11 @@ class Plan:
 
 def make_plan(cfg, rebuild_local=False, refresh=False):
     tokens = cfg.active()
+    groups = ", ".join(u for u, _ in cfg.uses) or "(none)"
+    _core.log(f"active groups: {groups}; {len(tokens)} declared package(s)")
     if refresh:
         remotes.refresh_remote(tokens)
+    _core.log("reading installed packages")
     inst = _core.installed()
     repos = None
     p = Plan()
@@ -65,6 +68,11 @@ def make_plan(cfg, rebuild_local=False, refresh=False):
             else:
                 p.aur.append(base)
     p.extra = sorted(n for n in _core.explicit() if n not in p.declared)
+    changes = (
+        len(p.repo) + len(p.aur) + len(p.local) + len(p.bin)
+        + len(p.pinned) + len(p.pinned_nosrc)
+    )
+    _core.log(f"plan: {len(p.declared)} declared, {changes} change(s), {len(p.extra)} extra")
     return p
 
 def repo_plan_info(names):
@@ -167,6 +175,7 @@ def services_pending(cfg):
 
 def apply_services(cfg):
     for act, unit in services_pending(cfg):
+        _core.log(f"service: {act} {unit}")
         _core.run(["systemctl", "--user", act, unit])
 
 def aur_upgrade_plan(cfg, inst, repos):
@@ -184,6 +193,7 @@ def aur_upgrade_plan(cfg, inst, repos):
     names.sort()
     if not names:
         return []
+    _core.log(f"checking AUR versions for {len(names)} package(s)")
     vers = _core.aur_versions(names)
     if vers is None:
         _core.warn("AUR version lookup failed; skipping AUR upgrades")

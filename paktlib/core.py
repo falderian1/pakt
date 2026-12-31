@@ -38,6 +38,12 @@ def die(msg):
 def warn(msg):
     print(f"pakt: {msg}", file=sys.stderr)
 
+def log(msg):
+    """Progress line for humans; stderr keeps stdout parseable."""
+    if os.environ.get("PAKT_QUIET"):
+        return
+    print(f"{dim('pakt:')} {msg}", file=sys.stderr, flush=True)
+
 def _tty():
     return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 

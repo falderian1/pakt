@@ -147,6 +147,7 @@ installs the `pakt` launcher plus `paktlib/` under `/usr/lib/pakt/`.
 
 - AUR builds run `makepkg` in `~/.pakt/build/<name>` as your user, no sandbox.
 - AUR `upgrade`/`search --aur` use the AUR RPC (JSON, `urllib`).
+- Progress/status lines go to stderr; set `PAKT_QUIET=1` to suppress them.
 - No `--json`/`--tsv` output; `list` is human-facing.
 - `apply` rebuilds a `local:` package when its literal `pkgver-pkgrel` differs from
   the installed version; `--rebuild-local` forces a rebuild anyway (`install

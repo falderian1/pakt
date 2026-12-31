@@ -58,6 +58,7 @@ def shell_apply(cfg):
         cur = ""
     if cur == want:
         return
+    _core.log(f"shell: writing {_core.SHELL_SH}")
     _core.SHELL_SH.parent.mkdir(parents=True, exist_ok=True)
     tmp = _core.SHELL_SH.with_name(_core.SHELL_SH.name + f".tmp.{os.getpid()}")
     tmp.write_text(want)

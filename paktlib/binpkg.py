@@ -104,6 +104,7 @@ def write_cache(url, data):
 def fetch_manifest(url):
     if not valid_url(url):
         raise RuntimeError(f"invalid bin manifest URL '{url}'")
+    _core.log(f"bin: fetching manifest {url}")
     req = urllib.request.Request(
         url,
         headers={

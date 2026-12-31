@@ -183,6 +183,7 @@ def resolve_install_tokens(tokens):
             missing_index[name] = idx
     if not check_aur:
         return tokens
+    _core.log(f"checking AUR for: {' '.join(check_aur)}")
     missing = aur_missing(check_aur)
     if missing is None:
         _core.warn("cannot reach AUR to verify: " + " ".join(check_aur))
@@ -208,6 +209,7 @@ def resolve_install_tokens(tokens):
 
 def plan_selected_tokens(tokens, rebuild_local=False, refresh=False):
     """Plan only the requested tokens, independent of the active groups."""
+    _core.log(f"planning {len(tokens)} selected item(s)")
     if refresh:
         remotes.refresh_remote(tokens)
     inst = _core.installed()
@@ -456,6 +458,7 @@ def cmd_uninstall(args):
         print("aborted.")
         return
     state.snapshot_state()
+    _core.log(f"remove: running pacman -Rns {' '.join(to_remove)}")
     _core.run_priv(["pacman", "-Rns", "--noconfirm", "--"] + to_remove)
     write_conf(new_src)
     print("removed from config:", " ".join(targets))

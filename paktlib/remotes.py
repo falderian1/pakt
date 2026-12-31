@@ -28,6 +28,7 @@ def fetch_remote(url):
     base = _core.ROOT / "remote"
     d = base / name
     if (d / ".git").exists():
+        _core.log(f"remote: updating {name}")
         r = _core.capture(["git", "-C", str(d), "pull", "--ff-only", "--quiet"])
         if r.returncode != 0:
             r = _core.capture(["git", "-C", str(d), "fetch", "--depth", "1", "--quiet", "origin"])
@@ -46,6 +47,7 @@ def fetch_remote(url):
         _core.die(f"{d} exists, is not a git checkout and has no PKGBUILD")
     else:
         base.mkdir(parents=True, exist_ok=True)
+        _core.log(f"remote: cloning {name} from {url}")
         try:
             _core.run(["git", "clone", "--depth", "1", "--quiet", url, str(d)])
         except RuntimeError as e:
@@ -84,6 +86,7 @@ def refresh_remote(tokens):
         d = Path(os.path.expanduser(lp))
         if not (d / ".git").exists():
             continue
+        _core.log(f"remote: checking {d.name}")
         before = _core.capture(["git", "-C", str(d), "rev-parse", "HEAD"]).stdout.strip()
         r = _core.capture(["git", "-C", str(d), "pull", "--ff-only", "--quiet"])
         if r.returncode != 0:
